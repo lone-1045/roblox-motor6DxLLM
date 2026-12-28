@@ -1,6 +1,5 @@
 --[[
     LLM-Controlled Companion Rig v3.6
-    - Intercepted chat reliably queued & sent to Ollama on executor thread (no ".ai" needed)
     - Custom System Prompt menu edits persona only; action hints are locked & hidden
     - Very short auto-expiring memory (2 turns, 90s TTL) + anti-loop guards
     - Higher temperature (0.92) with min_p + repeat/presence penalties
@@ -67,12 +66,6 @@ local CONFIG = {
     DECISION_INTERVAL = 16,
     CHAT_GRACE_SECONDS = 22,
     HEALTH_POLL_INTERVAL = 30,
-
-    -- Chat Interception
-    CHAT_PREFIX = ".ai",
-    ENABLE_CHAT_HOOK = true,       -- Set false if your mobile executor crashes on hookmetamethod
-    INTERCEPT_ON_START = true,     -- Toggleable live in the HUD (when ON, no ".ai" prefix needed)
-    ECHO_PRIVATE_TO_CHAT = true,
 
     -- Personality
     NPC_NAME = "Echo",
@@ -160,7 +153,6 @@ local STATIC_AUTO_SYSTEM = string.format(
 local isRunning = true
 local aiPaused = false
 local autoUseLLM = CONFIG.AUTONOMOUS_USE_LLM
-local chatInterceptEnabled = CONFIG.INTERCEPT_ON_START
 local connections = {}
 
 local function trackConn(conn)
@@ -181,9 +173,6 @@ end
 
 local requestFunc = getRequestFunc()
 local clipboardFunc = setclipboard or toclipboard or (Clipboard and Clipboard.set)
-local hookMetaFunc = hookmetamethod
-local getMethodFunc = getnamecallmethod or get_namecall_method
-local wrapCClosure = newcclosure or function(fn) return fn end
 
 local isModernChat = false
 pcall(function()
@@ -216,16 +205,10 @@ local activeCustomDesc = nil
 local activeCustomRigType = Enum.HumanoidRigType.R15
 local isMorphing = false
 
--- Decoupled Intercept Queue (runs HTTP on executor's own thread, not hooked chat thread)
-local interceptQueue = {}
-local lastEnqueuedText = ""
-local lastEnqueuedTime = 0
-
 local ollamaOnline = false
 local llmBusy = false
 local chatWaitingCount = 0
 local lastUserChatFinished = 0
-local hookActive = false
 
 local currentAction = "FOLLOW"
 local currentTarget = nil
@@ -251,7 +234,7 @@ local activeEmoteTrack = nil
 local currentLocomotion = nil
 
 local createRig, cleanup, teleportNearPlayer, triggerEmote, setStatus, clearMemoryState
-local respondToChat, morphToPlayer, exportRigToJSON, loadRigFromJSON, updateInterceptUI
+local respondToChat, morphToPlayer, exportRigToJSON, loadRigFromJSON
 local loadRemoteAnimation
 
 --==================================================
@@ -815,7 +798,6 @@ local function createDebugUI()
         return btn
     end
 
-    local interceptBtn = makeActionBtn("Intercept: ON", Color3.fromRGB(46, 132, 92))
     local sysPromptBtn = makeActionBtn("System Prompt", Color3.fromRGB(115, 72, 168))
     local actionDescBtn = makeActionBtn("Action Descriptions", Color3.fromRGB(92, 76, 156))
     local pauseBtn = makeActionBtn("Pause AI", Color3.fromRGB(52, 60, 82))
@@ -824,7 +806,6 @@ local function createDebugUI()
         autoUseLLM and Color3.fromRGB(55, 95, 125) or Color3.fromRGB(55, 115, 82)
     )
     local tpBtn = makeActionBtn("Summon Rig", Color3.fromRGB(48, 88, 145))
-    local emoteBtn = makeActionBtn("Dance / Wave", Color3.fromRGB(98, 62, 138))
     local clearMemBtn = makeActionBtn("Clear Memory", Color3.fromRGB(80, 56, 56))
     local pingBtn = makeActionBtn("Ping Server", Color3.fromRGB(64, 72, 92))
 
@@ -1048,18 +1029,15 @@ local function createDebugUI()
         actionDescBtn = actionDescBtn,
         status = makeRow(38, "Status"),
         server = makeRow(59, "Ollama Server"),
-        hook = makeRow(80, "Chat Intercept"),
         rig = makeRow(101, "Avatar Rig"),
         decision = makeRow(122, "Action"),
         distance = makeRow(143, "Distance"),
         memory = makeRow(164, "Memory Turns"),
         chat = makeRow(185, "Chat State"),
-        interceptBtn = interceptBtn,
         sysPromptBtn = sysPromptBtn,
         pauseBtn = pauseBtn,
         autoModeBtn = autoModeBtn,
         tpBtn = tpBtn,
-        emoteBtn = emoteBtn,
         clearMemBtn = clearMemBtn,
         pingBtn = pingBtn
     }
@@ -1273,33 +1251,7 @@ clearMemoryState = function(notify)
     end
 end
 
-updateInterceptUI = function()
-    if chatInterceptEnabled then
-        ui.interceptBtn.Text = "Intercept: ON"
-        ui.interceptBtn.BackgroundColor3 = Color3.fromRGB(46, 132, 92)
-        if hookActive then
-            setStatus(ui.hook, "ON -> LLM (PRIV)", Color3.fromRGB(80, 220, 120))
-        else
-            setStatus(ui.hook, "ON -> LLM (PUB)", Color3.fromRGB(240, 200, 80))
-        end
-    else
-        ui.interceptBtn.Text = "Intercept: OFF"
-        ui.interceptBtn.BackgroundColor3 = Color3.fromRGB(68, 72, 90)
-        setStatus(ui.hook, "OFF (PUBLIC CHAT)", Color3.fromRGB(160, 175, 210))
-    end
-end
-
 -- Wire up HUD buttons
-trackConn(ui.interceptBtn.MouseButton1Click:Connect(function()
-    chatInterceptEnabled = not chatInterceptEnabled
-    updateInterceptUI()
-    if chatInterceptEnabled then
-        showLocalSystemEcho("[" .. CONFIG.NPC_NAME .. "] Chat Intercept ON — your chat is sent privately to " .. CONFIG.NPC_NAME .. ".", "#7CE0A0")
-    else
-        showLocalSystemEcho("[" .. CONFIG.NPC_NAME .. "] Chat Intercept OFF — Roblox chat goes to public server.", "#A8B8D8")
-    end
-end))
-
 trackConn(ui.pauseBtn.MouseButton1Click:Connect(function()
     aiPaused = not aiPaused
     ui.pauseBtn.Text = aiPaused and "Resume AI" or "Pause AI"
@@ -1324,12 +1276,6 @@ trackConn(ui.tpBtn.MouseButton1Click:Connect(function()
     else
         createRig()
     end
-end))
-
-local nextEmoteToggle = false
-trackConn(ui.emoteBtn.MouseButton1Click:Connect(function()
-    nextEmoteToggle = not nextEmoteToggle
-    triggerEmote(nextEmoteToggle and "DANCE" or "WAVE")
 end))
 
 trackConn(ui.clearMemBtn.MouseButton1Click:Connect(function()
@@ -2534,194 +2480,6 @@ respondToChat = function(speakerName, message, isLocalUser)
 end
 
 --==================================================
--- Outgoing Chat Interceptor (Queues Safely to Executor Thread)
---==================================================
-
-local function enqueueInterceptedMessage(rawMessage)
-    local trimmed = tostring(rawMessage or ""):gsub("^%s+", ""):gsub("%s+$", "")
-    if trimmed == "" then return end
-
-    local now = os.clock()
-    if trimmed == lastEnqueuedText and (now - lastEnqueuedTime) < 0.35 then
-        return
-    end
-    lastEnqueuedText = trimmed
-    lastEnqueuedTime = now
-
-    table.insert(interceptQueue, trimmed)
-end
-
-local function handleLocalIntercept(rawMessage)
-    if not chatInterceptEnabled then
-        return false
-    end
-
-    if type(rawMessage) ~= "string" then
-        return false
-    end
-
-    local trimmed = rawMessage:gsub("^%s+", ""):gsub("%s+$", "")
-    if trimmed == "" then
-        return false
-    end
-
-    -- Pure table push inside __namecall hook (no HTTP or Roblox calls on hooked thread)
-    enqueueInterceptedMessage(trimmed)
-    return true
-end
-
-local function installChatInterceptor()
-    if not CONFIG.ENABLE_CHAT_HOOK then
-        hookActive = false
-        updateInterceptUI()
-        return false
-    end
-
-    if type(hookMetaFunc) ~= "function" or type(getMethodFunc) ~= "function" then
-        hookActive = false
-        updateInterceptUI()
-        return false
-    end
-
-    env.LLMRigChatInterceptor = function(self, method, firstArg)
-        if not isRunning then return false end
-
-        if method == "SendAsync" and typeof(self) == "Instance" and self:IsA("TextChannel") then
-            return handleLocalIntercept(firstArg)
-        end
-
-        if method == "FireServer" and typeof(self) == "Instance"
-            and self:IsA("RemoteEvent") and self.Name == "SayMessageRequest" then
-            return handleLocalIntercept(firstArg)
-        end
-
-        if method == "Chat" and self == Players then
-            return handleLocalIntercept(firstArg)
-        end
-
-        return false
-    end
-
-    if not env.LLMRigNamecallHooked then
-        local ok = pcall(function()
-            local oldNamecall
-            oldNamecall = hookMetaFunc(game, "__namecall", wrapCClosure(function(self, ...)
-                local method = getMethodFunc()
-                if method == "SendAsync" or method == "FireServer" or method == "Chat" then
-                    local handler = env.LLMRigChatInterceptor
-                    if handler then
-                        local firstArg = ...
-                        if type(firstArg) == "string" and handler(self, method, firstArg) then
-                            return nil
-                        end
-                    end
-                end
-                return oldNamecall(self, ...)
-            end))
-        end)
-
-        if not ok then
-            env.LLMRigChatInterceptor = nil
-            hookActive = false
-            updateInterceptUI()
-            return false
-        end
-
-        env.LLMRigNamecallHooked = true
-    end
-
-    hookActive = true
-    updateInterceptUI()
-    return true
-end
-
-installChatInterceptor()
-
--- Dedicated executor-thread worker: processes intercepted chat & sends to LLM
-task.spawn(function()
-    while isRunning do
-        if #interceptQueue > 0 then
-            local rawMsg = table.remove(interceptQueue, 1)
-            local stripped = extractAICommand(rawMsg)
-            local prompt = (stripped ~= nil) and stripped or rawMsg
-
-            if prompt ~= "" then
-                -- Only trigger morph on explicit "/morph <user>" or ".ai morph <user>"
-                local morphTarget = prompt:match("^/[Mm][Oo][Rr][Pp][Hh]%s+(.+)$")
-                    or (stripped ~= nil and prompt:match("^[Mm][Oo][Rr][Pp][Hh]%s+(.+)$"))
-
-                if morphTarget then
-                    morphToPlayer(morphTarget)
-                else
-                    showLocalSystemEcho("[You -> " .. CONFIG.NPC_NAME .. "] " .. prompt)
-                    respondToChat(LocalPlayer.DisplayName, prompt, true)
-                end
-            end
-        end
-        task.wait(0.03)
-    end
-end)
-
---==================================================
--- Chat Listener (Fallback if No Hook + Optional Others)
---==================================================
-
-local chatConnected = hookActive
-
-local function onIncomingChatMessage(uid, speakerName, rawText)
-    local isLocal = (uid == LocalPlayer.UserId)
-
-    if isLocal then
-        if hookActive or not chatInterceptEnabled then return end
-        enqueueInterceptedMessage(rawText)
-        return
-    end
-
-    if not CONFIG.LISTEN_TO_OTHER_PLAYERS then return end
-    local prompt = extractAICommand(rawText)
-    if prompt and prompt ~= "" then
-        respondToChat(speakerName, prompt, false)
-    end
-end
-
-if (not hookActive) or CONFIG.LISTEN_TO_OTHER_PLAYERS then
-    if isModernChat then
-        local ok = pcall(function()
-            trackConn(TextChatService.MessageReceived:Connect(function(textChatMessage)
-                if not textChatMessage or not textChatMessage.TextSource then return end
-                local uid = textChatMessage.TextSource.UserId
-                local speaker = Players:GetPlayerByUserId(uid)
-                onIncomingChatMessage(uid, speaker and speaker.DisplayName or "Player", textChatMessage.Text)
-            end))
-        end)
-        chatConnected = chatConnected or ok
-    else
-        local ok = pcall(function()
-            local function hookPlayer(plr)
-                if plr == LocalPlayer or CONFIG.LISTEN_TO_OTHER_PLAYERS then
-                    trackConn(plr.Chatted:Connect(function(msg)
-                        onIncomingChatMessage(plr.UserId, plr.DisplayName, msg)
-                    end))
-                end
-            end
-            for _, plr in ipairs(Players:GetPlayers()) do
-                hookPlayer(plr)
-            end
-            if CONFIG.LISTEN_TO_OTHER_PLAYERS then
-                trackConn(Players.PlayerAdded:Connect(hookPlayer))
-            end
-        end)
-        chatConnected = chatConnected or ok
-    end
-end
-
-setStatus(
-    ui.chat,
-    chatConnected and "READY" or "USE HUD INPUT",
-    chatConnected and Color3.fromRGB(80, 220, 120) or Color3.fromRGB(240, 200, 80)
-)
-
---==================================================
 -- Main Heartbeat Loop
 --==================================================
 
@@ -2847,9 +2605,6 @@ end))
 
 cleanup = function()
     isRunning = false
-    env.LLMRigChatInterceptor = nil
-    table.clear(interceptQueue)
-
     for _, conn in ipairs(connections) do
         pcall(function() conn:Disconnect() end)
     end
