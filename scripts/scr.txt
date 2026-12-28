@@ -1013,6 +1013,8 @@ local function createDebugUI()
         promptMenu = promptMenu,
         actionMenu = actionMenu,
         actionDescBtn = actionDescBtn,
+        actionBoxes = actionBoxes,
+        sysPromptBox = sysPromptBox,
         status = makeRow(38, "Status"),
         server = makeRow(59, "Ollama Server"),
         rig = makeRow(101, "Avatar Rig"),
@@ -1834,6 +1836,21 @@ loadRigFromJSON = function(rawJson)
         if type(settings.WalkSpeed) == "number" then CONFIG.WALK_SPEED = math.max(1, settings.WalkSpeed) end
         if type(settings.RunSpeed) == "number" then CONFIG.RUN_SPEED = math.max(1, settings.RunSpeed) end
         if type(settings.JumpPower) == "number" then CONFIG.JUMP_POWER = math.max(1, settings.JumpPower) end
+    end
+
+    if ui.sysPromptBox then ui.sysPromptBox.Text = customPersonaPrompt end
+    if ui.actionBoxes then
+        for actionName, box in pairs(ui.actionBoxes) do
+            box.Text = actionDescriptions[actionName] or ACTION_DESCRIPTION_DEFAULTS[actionName] or ""
+        end
+    end
+    if ui.autoModeBtn then
+        ui.autoModeBtn.Text = autoUseLLM and "Auto: LLM" or "Auto: Local"
+        ui.autoModeBtn.BackgroundColor3 = autoUseLLM and Color3.fromRGB(55, 95, 125) or Color3.fromRGB(55, 115, 82)
+    end
+    if ui.pauseBtn then
+        ui.pauseBtn.Text = aiPaused and "Resume AI" or "Pause AI"
+        ui.pauseBtn.BackgroundColor3 = aiPaused and Color3.fromRGB(48, 130, 82) or Color3.fromRGB(52, 60, 82)
     end
 
     task.spawn(function()
