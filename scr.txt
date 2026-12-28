@@ -1,0 +1,2765 @@
+--[[
+    LLM-Controlled Companion Rig v3.6
+    - Intercepted chat reliably queued & sent to Ollama on executor thread (no ".ai" needed)
+    - Custom System Prompt menu edits persona only; action hints are locked & hidden
+    - Very short auto-expiring memory (2 turns, 90s TTL) + anti-loop guards
+    - Higher temperature (0.92) with min_p + repeat/presence penalties
+    - LAN Base URL: http://192.168.0.157:11434
+    - Avatar Mocking + Single-JSON Rig Save/Load
+]]
+
+--==================================================
+-- Clean Up Any Previous Execution
+--==================================================
+
+local env = (getgenv and getgenv()) or _G
+if type(env.LLMRigCleanup) == "function" then
+    pcall(env.LLMRigCleanup)
+end
+
+--==================================================
+-- Services
+--==================================================
+
+local Players = game:GetService("Players")
+local HttpService = game:GetService("HttpService")
+local RunService = game:GetService("RunService")
+local PathfindingService = game:GetService("PathfindingService")
+local TextChatService = game:GetService("TextChatService")
+local ChatService = game:GetService("Chat")
+local StarterGui = game:GetService("StarterGui")
+local TweenService = game:GetService("TweenService")
+local UserInputService = game:GetService("UserInputService")
+
+local LocalPlayer = Players.LocalPlayer
+while not LocalPlayer do
+    task.wait()
+    LocalPlayer = Players.LocalPlayer
+end
+
+--==================================================
+-- Configuration
+--==================================================
+
+local CONFIG = {
+    ANIMATION_BASE_URL = "https://raw.githubusercontent.com/OWNER/REPO/main/animations/",
+    ANIMATION_MANIFEST_URL = "https://raw.githubusercontent.com/OWNER/REPO/main/animations/animation_manifest.json",
+    BASE_URL = "http://192.168.0.157:11434",
+    MODEL = "mesakh123/nemotron-3.5-bolt-abliterated:e4b",
+
+    EXTRA_HEADERS = {
+        ["Origin"] = "http://localhost",
+        ["User-Agent"] = "Mozilla/5.0",
+    },
+
+    -- LLM Tuning (Higher Temp, Short Memory, Low Noise)
+    NUM_CTX = 512,
+    KEEP_ALIVE = "30m",
+    CHAT_MAX_TOKENS = 80,
+    AUTO_MAX_TOKENS = 12,
+    CHAT_TEMPERATURE = 0.92,
+    AUTO_TEMPERATURE = 1.0,
+    MAX_MEMORY_TURNS = 2,
+    MEMORY_TTL_SECONDS = 90,
+
+    -- Autonomous Behavior (Local default protects Ollama chat KV-cache; toggleable in HUD)
+    AUTONOMOUS_USE_LLM = false,
+    DECISION_INTERVAL = 16,
+    CHAT_GRACE_SECONDS = 22,
+    HEALTH_POLL_INTERVAL = 30,
+
+    -- Chat Interception
+    CHAT_PREFIX = ".ai",
+    ENABLE_CHAT_HOOK = true,       -- Set false if your mobile executor crashes on hookmetamethod
+    INTERCEPT_ON_START = true,     -- Toggleable live in the HUD (when ON, no ".ai" prefix needed)
+    ECHO_PRIVATE_TO_CHAT = true,
+
+    -- Personality
+    NPC_NAME = "Echo",
+    PERSONALITY = "witty, curious friend hanging out in Roblox",
+
+    -- Movement & Ranges
+    FOLLOW_DISTANCE = 7,
+    SPRINT_DISTANCE = 22,
+    TELEPORT_DISTANCE = 110,
+    WANDER_RADIUS = 18,
+    OTHER_PLAYER_DISTANCE = 50,
+    LISTEN_TO_OTHER_PLAYERS = false,
+    WALK_SPEED = 14,
+    RUN_SPEED = 22,
+    JUMP_POWER = 50,
+    MOVE_UPDATE_RATE = 0.12,
+    PATH_UPDATE_RATE = 0.8,
+    OTHER_CHAT_COOLDOWN = 0.8
+}
+
+local CLEAN_BASE_URL = CONFIG.BASE_URL:gsub("/+$", "")
+local OLLAMA_CHAT_URL = CLEAN_BASE_URL .. "/api/chat"
+local OLLAMA_TAGS_URL = CLEAN_BASE_URL .. "/api/tags"
+local IS_QWEN3 = CONFIG.MODEL:lower():find("qwen3", 1, true) ~= nil
+
+-- Editable persona prompt (shown in the System Prompt menu)
+local DEFAULT_USER_PROMPT = string.format(
+    "You are %s, a %s. Reply in 1 short casual sentence, plain text only, never repeat yourself.",
+    CONFIG.NPC_NAME,
+    CONFIG.PERSONALITY
+)
+
+-- Hidden & locked action hints (always appended before sending to Ollama, never shown in editor)
+local LOCKED_ACTION_HINTS = "If asked to move or emote, start with ONE tag: [FOLLOW] [WANDER] [STOP] [LOOK] [WAVE] [DANCE] [SIT] [JUMP] [CIRCLE] [ACTION1] [ACTION2] [ACTION3]."
+
+local customPersonaPrompt = DEFAULT_USER_PROMPT
+
+local function getEffectiveChatSystemPrompt()
+    local persona = tostring(customPersonaPrompt or DEFAULT_USER_PROMPT):gsub("^%s+", ""):gsub("%s+$", "")
+    if persona == "" then
+        persona = DEFAULT_USER_PROMPT
+    end
+
+    local combined = persona .. "\n" .. LOCKED_ACTION_HINTS
+    if IS_QWEN3 and not combined:lower():find("/no_think", 1, true) then
+        combined = combined .. "\n/no_think"
+    end
+    return combined
+end
+
+local STATIC_AUTO_SYSTEM = string.format(
+    "Reply with ONE uppercase word only: FOLLOW, WANDER, CIRCLE, LOOK, WAVE, DANCE, SIT, JUMP, or STOP. Do not repeat the last action.%s",
+    IS_QWEN3 and " /no_think" or ""
+)
+
+--==================================================
+-- Lifecycle & Executor Detection
+--==================================================
+
+local isRunning = true
+local aiPaused = false
+local autoUseLLM = CONFIG.AUTONOMOUS_USE_LLM
+local chatInterceptEnabled = CONFIG.INTERCEPT_ON_START
+local connections = {}
+
+local function trackConn(conn)
+    if conn then
+        table.insert(connections, conn)
+    end
+    return conn
+end
+
+local function getRequestFunc()
+    if syn and syn.request then return syn.request end
+    if http and http.request then return http.request end
+    if http_request then return http_request end
+    if fluxus and fluxus.request then return fluxus.request end
+    if request then return request end
+    return nil
+end
+
+local requestFunc = getRequestFunc()
+local clipboardFunc = setclipboard or toclipboard or (Clipboard and Clipboard.set)
+local hookMetaFunc = hookmetamethod
+local getMethodFunc = getnamecallmethod or get_namecall_method
+local wrapCClosure = newcclosure or function(fn) return fn end
+
+local isModernChat = false
+pcall(function()
+    isModernChat = (TextChatService.ChatVersion == Enum.ChatVersion.TextChatService)
+end)
+
+local function buildHeaders(isJson)
+    local headers = {}
+    for k, v in pairs(CONFIG.EXTRA_HEADERS) do
+        headers[k] = v
+    end
+    if isJson then
+        headers["Content-Type"] = "application/json"
+    end
+    return headers
+end
+
+--==================================================
+-- Shared State & Forward Declarations
+--==================================================
+
+local character, humanoid, rootPart
+local fakeRig, fakeHumanoid, fakeRoot, fakeHead
+local neckJoint, neckBaseC0, isR15
+
+-- Avatar Mocking & Custom JSON Rig State
+local targetAvatarUserId = LocalPlayer.UserId
+local targetAvatarName = LocalPlayer.Name
+local activeCustomDesc = nil
+local activeCustomRigType = Enum.HumanoidRigType.R15
+local isMorphing = false
+
+-- Decoupled Intercept Queue (runs HTTP on executor's own thread, not hooked chat thread)
+local interceptQueue = {}
+local lastEnqueuedText = ""
+local lastEnqueuedTime = 0
+
+local ollamaOnline = false
+local llmBusy = false
+local chatWaitingCount = 0
+local lastUserChatFinished = 0
+local hookActive = false
+
+local currentAction = "FOLLOW"
+local currentTarget = nil
+local wanderTarget = nil
+local orbitAngle = 0
+
+local currentWaypoints = {}
+local currentWaypointIndex = 1
+local lastPathUpdate = 0
+local lastMoveUpdate = 0
+local isComputingPath = false
+
+local lastStuckCheck = 0
+local lastStuckPos = nil
+local stuckStrikes = 0
+
+local chatMemory = {}
+local lastAssistantReply = ""
+local lastMemoryTimestamp = 0
+
+local animTracks = {}
+local activeEmoteTrack = nil
+local currentLocomotion = nil
+
+local createRig, cleanup, teleportNearPlayer, triggerEmote, setStatus, clearMemoryState
+local respondToChat, morphToPlayer, exportRigToJSON, loadRigFromJSON, updateInterceptUI
+local loadRemoteAnimation
+
+--==================================================
+-- Prefix Parser & Local-Only Echo
+--==================================================
+
+local function extractAICommand(rawMsg)
+    if type(rawMsg) ~= "string" then
+        return nil
+    end
+
+    local trimmed = rawMsg:gsub("^%s+", "")
+    local prefix = CONFIG.CHAT_PREFIX:lower()
+    local lower = trimmed:lower()
+
+    if lower == prefix then
+        return ""
+    end
+
+    if lower:sub(1, #prefix) == prefix then
+        local nextChar = trimmed:sub(#prefix + 1, #prefix + 1)
+        if nextChar == " " or nextChar == "\t" or nextChar == "\n" then
+            return trimmed:sub(#prefix + 2):gsub("^%s+", "")
+        end
+    end
+
+    return nil
+end
+
+local function escapeRichText(str)
+    return tostring(str):gsub("&", "&amp;"):gsub("<", "&lt;"):gsub(">", "&gt;")
+end
+
+local function showLocalSystemEcho(text, hexColor)
+    if not CONFIG.ECHO_PRIVATE_TO_CHAT then return end
+    hexColor = hexColor or "#82C8FF"
+
+    if isModernChat then
+        pcall(function()
+            local channels = TextChatService:FindFirstChild("TextChannels")
+            local sysChannel = channels and (channels:FindFirstChild("RBXSystem") or channels:FindFirstChild("RBXGeneral"))
+            if sysChannel and sysChannel:IsA("TextChannel") then
+                sysChannel:DisplaySystemMessage(
+                    string.format('<font color="%s">%s</font>', hexColor, escapeRichText(text))
+                )
+            end
+        end)
+    else
+        pcall(function()
+            StarterGui:SetCore("ChatMakeSystemMessage", {
+                Text = text,
+                Color = Color3.fromHex(hexColor),
+                Font = Enum.Font.GothamMedium
+            })
+        end)
+    end
+end
+
+--==================================================
+-- Action Parsing (Handles Spaces, Prefixes & Aliases)
+--==================================================
+
+local VALID_ACTIONS = {
+    FOLLOW = true, WANDER = true, STOP = true, LOOK = true,
+    WAVE = true, DANCE = true, SIT = true, JUMP = true, CIRCLE = true, ACTION1 = true,
+}
+
+local ACTION_ALIASES = {
+    FOLLOW = "FOLLOW", COME = "FOLLOW", CHASE = "FOLLOW",
+    WANDER = "WANDER", ROAM = "WANDER", EXPLORE = "WANDER",
+    STOP = "STOP", STAY = "STOP", WAIT = "STOP", IDLE = "STOP", FREEZE = "STOP", HALT = "STOP",
+    LOOK = "LOOK", WATCH = "LOOK", FACE = "LOOK",
+    WAVE = "WAVE", GREET = "WAVE",
+    DANCE = "DANCE", BOOGIE = "DANCE", GROOVE = "DANCE",
+    SIT = "SIT", REST = "SIT", CHILL = "SIT",
+    JUMP = "JUMP", HOP = "JUMP", LEAP = "JUMP", BOUNCE = "JUMP",
+    CIRCLE = "CIRCLE", ORBIT = "CIRCLE", SPIN = "CIRCLE",
+    ACTION1 = "ACTION1", ACTION2 = "ACTION2", ACTION3 = "ACTION3",
+}
+
+local function cleanLLMText(text)
+    if not text then return "" end
+    text = tostring(text)
+    text = text:gsub("<think>.-</think>", "")
+    text = text:gsub("</?think>", "")
+    text = text:gsub("```%w*", "")
+    text = text:gsub("```", "")
+    text = text:gsub("%s+", " ")
+    text = text:gsub("^%s+", "")
+    text = text:gsub("%s+$", "")
+    return text
+end
+
+local function stripSelfNamePrefix(text)
+    if not text or text == "" then return "" end
+    local lowerName = CONFIG.NPC_NAME:lower()
+    if text:lower():sub(1, #lowerName) == lowerName then
+        local after = text:sub(#lowerName + 1)
+        local stripped = after:match("^%s*:%s*(.*)$")
+        if stripped then
+            return stripped
+        end
+    end
+    return text
+end
+
+local function extractActionFromToken(tokenText)
+    if not tokenText then return nil end
+    local upper = tostring(tokenText):upper()
+    for word in upper:gmatch("%w+") do
+        local mapped = ACTION_ALIASES[word]
+        if mapped then
+            return mapped
+        end
+    end
+    return nil
+end
+
+local function parseActionAndReply(rawText)
+    if not rawText or rawText == "" then
+        return nil, ""
+    end
+
+    local foundAction = nil
+    local working = stripSelfNamePrefix(rawText)
+    working = working:gsub("[*_]+%s*(%b[])%s*[*_]+", "%1")
+
+    working = working:gsub("%b[]", function(bracketed)
+        local inner = bracketed:sub(2, -2)
+        local act = extractActionFromToken(inner)
+        if act then
+            if not foundAction then
+                foundAction = act
+            end
+            return " "
+        end
+        return bracketed
+    end)
+
+    if not foundAction then
+        local trimmed = cleanLLMText(working)
+        local upperTrim = trimmed:upper():gsub("[%.%!%?]+$", "")
+        if ACTION_ALIASES[upperTrim] then
+            foundAction = ACTION_ALIASES[upperTrim]
+            working = ""
+        else
+            local prefixAct, rest = trimmed:match("^[Aa][Cc][Tt][Ii][Oo][Nn]%s*[:%-]%s*(%w+)%s*(.*)$")
+            if prefixAct and ACTION_ALIASES[prefixAct:upper()] then
+                foundAction = ACTION_ALIASES[prefixAct:upper()]
+                working = rest or ""
+            end
+        end
+    end
+
+    local replyText = cleanLLMText(working)
+    replyText = stripSelfNamePrefix(replyText)
+    replyText = replyText:gsub('^"(.*)"$', "%1"):gsub("^'(.*)'$", "%1")
+    replyText = replyText:gsub("^[%-%:%s]+", "")
+    replyText = replyText:gsub("[*_]+", "")
+    return foundAction, replyText
+end
+
+--==================================================
+-- Local Character Tracking
+--==================================================
+
+local function loadCharacter(newCharacter)
+    character = newCharacter
+    humanoid = character:WaitForChild("Humanoid")
+    rootPart = character:WaitForChild("HumanoidRootPart")
+end
+
+loadCharacter(LocalPlayer.Character or LocalPlayer.CharacterAdded:Wait())
+
+local function getRootPos(model)
+    if not model then return nil end
+    local hrp = model:FindFirstChild("HumanoidRootPart")
+    if hrp and hrp:IsA("BasePart") then
+        return hrp.Position
+    end
+    return nil
+end
+
+--==================================================
+-- Mobile-Friendly Draggable HUD + Custom Prompt Menu
+--==================================================
+
+local function attachDrag(dragHandle, targetFrame)
+    local dragging = false
+    local dragStart, startPos
+
+    trackConn(dragHandle.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1
+            or input.UserInputType == Enum.UserInputType.Touch then
+            dragging = true
+            dragStart = input.Position
+            startPos = targetFrame.Position
+        end
+    end))
+
+    trackConn(UserInputService.InputChanged:Connect(function(input)
+        if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement
+            or input.UserInputType == Enum.UserInputType.Touch) then
+            local delta = input.Position - dragStart
+            targetFrame.Position = UDim2.new(
+                startPos.X.Scale, startPos.X.Offset + delta.X,
+                startPos.Y.Scale, startPos.Y.Offset + delta.Y
+            )
+        end
+    end))
+
+    trackConn(UserInputService.InputEnded:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1
+            or input.UserInputType == Enum.UserInputType.Touch then
+            dragging = false
+        end
+    end))
+end
+
+local function createDebugUI()
+    local playerGui = LocalPlayer:WaitForChild("PlayerGui")
+    local oldGui = playerGui:FindFirstChild("LLMRigDebugUI")
+    if oldGui then oldGui:Destroy() end
+
+    local gui = Instance.new("ScreenGui")
+    gui.Name = "LLMRigDebugUI"
+    gui.ResetOnSpawn = false
+    gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+    gui.Parent = playerGui
+
+    local cam = workspace.CurrentCamera
+    local isCompactScreen = cam and (cam.ViewportSize.X < 750 or cam.ViewportSize.Y < 500)
+
+    local fullHeight = 448
+    local collapsedHeight = 32
+
+    -- Main HUD Frame
+    local frame = Instance.new("Frame")
+    frame.Name = "MainFrame"
+    frame.Size = UDim2.new(0, 326, 0, fullHeight)
+    frame.Position = isCompactScreen and UDim2.new(0, 10, 0, 10) or UDim2.new(0, 20, 0, 20)
+    frame.BackgroundColor3 = Color3.fromRGB(18, 19, 24)
+    frame.BackgroundTransparency = 0.08
+    frame.BorderSizePixel = 0
+    frame.ClipsDescendants = true
+    frame.Parent = gui
+
+    if isCompactScreen then
+        local uiScale = Instance.new("UIScale")
+        uiScale.Scale = 0.74
+        uiScale.Parent = frame
+    end
+
+    local corner = Instance.new("UICorner")
+    corner.CornerRadius = UDim.new(0, 10)
+    corner.Parent = frame
+
+    local stroke = Instance.new("UIStroke")
+    stroke.Color = Color3.fromRGB(55, 60, 80)
+    stroke.Thickness = 1
+    stroke.Parent = frame
+
+    -- Header Bar
+    local header = Instance.new("Frame")
+    header.Name = "Header"
+    header.Size = UDim2.new(1, 0, 0, collapsedHeight)
+    header.BackgroundColor3 = Color3.fromRGB(28, 30, 40)
+    header.BorderSizePixel = 0
+    header.Parent = frame
+
+    local headerCorner = Instance.new("UICorner")
+    headerCorner.CornerRadius = UDim.new(0, 10)
+    headerCorner.Parent = header
+
+    local title = Instance.new("TextLabel")
+    title.Size = UDim2.new(1, -74, 1, 0)
+    title.Position = UDim2.new(0, 10, 0, 0)
+    title.BackgroundTransparency = 1
+    title.Text = CONFIG.NPC_NAME .. " (" .. CONFIG.MODEL .. ")"
+    title.TextColor3 = Color3.fromRGB(240, 242, 255)
+    title.TextXAlignment = Enum.TextXAlignment.Left
+    title.Font = Enum.Font.GothamBold
+    title.TextSize = 12
+    title.TextTruncate = Enum.TextTruncate.AtEnd
+    title.Parent = header
+
+    local function makeHeaderBtn(parent, xOffset, text, bgColor)
+        local btn = Instance.new("TextButton")
+        btn.Size = UDim2.new(0, 24, 0, 22)
+        btn.Position = UDim2.new(1, xOffset, 0.5, -11)
+        btn.BackgroundColor3 = bgColor
+        btn.BorderSizePixel = 0
+        btn.Text = text
+        btn.TextColor3 = Color3.new(1, 1, 1)
+        btn.Font = Enum.Font.GothamBold
+        btn.TextSize = 12
+        btn.Parent = parent
+
+        local c = Instance.new("UICorner")
+        c.CornerRadius = UDim.new(0, 6)
+        c.Parent = btn
+        return btn
+    end
+
+    local minimizeBtn = makeHeaderBtn(header, -54, "—", Color3.fromRGB(50, 54, 70))
+    local closeBtn = makeHeaderBtn(header, -26, "✕", Color3.fromRGB(165, 50, 60))
+
+    attachDrag(header, frame)
+
+    local isCollapsed = false
+    trackConn(minimizeBtn.MouseButton1Click:Connect(function()
+        isCollapsed = not isCollapsed
+        minimizeBtn.Text = isCollapsed and "+" or "—"
+        TweenService:Create(
+            frame,
+            TweenInfo.new(0.16, Enum.EasingStyle.Quad, Enum.EasingDirection.Out),
+            { Size = UDim2.new(0, 326, 0, isCollapsed and collapsedHeight or fullHeight) }
+        ):Play()
+    end))
+
+    trackConn(closeBtn.MouseButton1Click:Connect(function()
+        if cleanup then cleanup() end
+    end))
+
+    local function makeRow(y, labelText)
+        local row = Instance.new("Frame")
+        row.Size = UDim2.new(1, -18, 0, 20)
+        row.Position = UDim2.new(0, 9, 0, y)
+        row.BackgroundTransparency = 1
+        row.Parent = frame
+
+        local label = Instance.new("TextLabel")
+        label.Size = UDim2.new(0.42, 0, 1, 0)
+        label.BackgroundTransparency = 1
+        label.Text = labelText
+        label.TextColor3 = Color3.fromRGB(155, 160, 178)
+        label.TextXAlignment = Enum.TextXAlignment.Left
+        label.Font = Enum.Font.Gotham
+        label.TextSize = 11
+        label.Parent = row
+
+        local value = Instance.new("TextLabel")
+        value.Size = UDim2.new(0.58, 0, 1, 0)
+        value.Position = UDim2.new(0.42, 0, 0, 0)
+        value.BackgroundTransparency = 1
+        value.Text = "—"
+        value.TextColor3 = Color3.new(1, 1, 1)
+        value.TextXAlignment = Enum.TextXAlignment.Right
+        value.Font = Enum.Font.GothamMedium
+        value.TextSize = 11
+        value.TextTruncate = Enum.TextTruncate.AtEnd
+        value.Parent = row
+
+        return value
+    end
+
+    local function styleTextBox(tb, placeholder)
+        tb.BackgroundColor3 = Color3.fromRGB(28, 31, 42)
+        tb.BorderSizePixel = 0
+        tb.Text = ""
+        tb.PlaceholderText = placeholder
+        tb.PlaceholderColor3 = Color3.fromRGB(120, 126, 145)
+        tb.TextColor3 = Color3.fromRGB(235, 240, 255)
+        tb.TextXAlignment = Enum.TextXAlignment.Left
+        tb.ClearTextOnFocus = false
+        tb.ClipsDescendants = true
+        tb.Font = Enum.Font.Gotham
+        tb.TextSize = 12
+
+        local c = Instance.new("UICorner")
+        c.CornerRadius = UDim.new(0, 6)
+        c.Parent = tb
+
+        local pad = Instance.new("UIPadding")
+        pad.PaddingLeft = UDim.new(0, 8)
+        pad.PaddingRight = UDim.new(0, 8)
+        pad.Parent = tb
+    end
+
+    local function makeSmallBtn(parent, size, pos, text, color)
+        local btn = Instance.new("TextButton")
+        btn.Size = size
+        btn.Position = pos
+        btn.BackgroundColor3 = color
+        btn.BorderSizePixel = 0
+        btn.Text = text
+        btn.TextColor3 = Color3.new(1, 1, 1)
+        btn.Font = Enum.Font.GothamBold
+        btn.TextSize = 11
+        btn.Parent = parent
+
+        local c = Instance.new("UICorner")
+        c.CornerRadius = UDim.new(0, 6)
+        c.Parent = btn
+        return btn
+    end
+
+    -- Row 1: Direct Private Prompt Box + Send
+    local promptRow = Instance.new("Frame")
+    promptRow.Size = UDim2.new(1, -18, 0, 28)
+    promptRow.Position = UDim2.new(0, 9, 0, 212)
+    promptRow.BackgroundTransparency = 1
+    promptRow.Parent = frame
+
+    local promptBox = Instance.new("TextBox")
+    promptBox.Size = UDim2.new(1, -56, 1, 0)
+    promptBox.Parent = promptRow
+    styleTextBox(promptBox, "Private prompt to " .. CONFIG.NPC_NAME .. "...")
+
+    local sendBtn = makeSmallBtn(
+        promptRow,
+        UDim2.new(0, 50, 1, 0),
+        UDim2.new(1, -50, 0, 0),
+        "Send",
+        Color3.fromRGB(56, 118, 200)
+    )
+
+    local function submitPromptBox()
+        local msg = promptBox.Text:gsub("^%s+", ""):gsub("%s+$", "")
+        promptBox.Text = ""
+        if msg ~= "" and respondToChat then
+            local stripped = extractAICommand(msg)
+            local finalMsg = (stripped ~= nil) and stripped or msg
+            if finalMsg ~= "" then
+                local morphTarget = finalMsg:match("^/[Mm][Oo][Rr][Pp][Hh]%s+(.+)$")
+                    or (stripped ~= nil and finalMsg:match("^[Mm][Oo][Rr][Pp][Hh]%s+(.+)$"))
+                if morphTarget and morphToPlayer then
+                    morphToPlayer(morphTarget)
+                    return
+                end
+                showLocalSystemEcho("[You -> " .. CONFIG.NPC_NAME .. "] " .. finalMsg)
+                respondToChat(LocalPlayer.DisplayName, finalMsg, true)
+            end
+        end
+    end
+
+    trackConn(promptBox.FocusLost:Connect(function(enterPressed)
+        if enterPressed then submitPromptBox() end
+    end))
+    trackConn(sendBtn.MouseButton1Click:Connect(submitPromptBox))
+
+    -- Row 2: Avatar Mock Input + Morph / Me
+    local morphRow = Instance.new("Frame")
+    morphRow.Size = UDim2.new(1, -18, 0, 28)
+    morphRow.Position = UDim2.new(0, 9, 0, 246)
+    morphRow.BackgroundTransparency = 1
+    morphRow.Parent = frame
+
+    local morphBox = Instance.new("TextBox")
+    morphBox.Size = UDim2.new(1, -96, 1, 0)
+    morphBox.Parent = morphRow
+    styleTextBox(morphBox, "Username or UserId to mock...")
+
+    local morphBtn = makeSmallBtn(
+        morphRow,
+        UDim2.new(0, 54, 1, 0),
+        UDim2.new(1, -90, 0, 0),
+        "Morph",
+        Color3.fromRGB(115, 72, 168)
+    )
+
+    local resetAvatarBtn = makeSmallBtn(
+        morphRow,
+        UDim2.new(0, 32, 1, 0),
+        UDim2.new(1, -32, 0, 0),
+        "Me",
+        Color3.fromRGB(62, 68, 86)
+    )
+
+    local function submitMorphBox()
+        local target = morphBox.Text:gsub("^%s+", ""):gsub("%s+$", "")
+        if target ~= "" and morphToPlayer then
+            morphBox.Text = ""
+            morphToPlayer(target)
+        end
+    end
+
+    trackConn(morphBox.FocusLost:Connect(function(enterPressed)
+        if enterPressed then submitMorphBox() end
+    end))
+    trackConn(morphBtn.MouseButton1Click:Connect(submitMorphBox))
+    trackConn(resetAvatarBtn.MouseButton1Click:Connect(function()
+        if morphToPlayer then
+            morphToPlayer(tostring(LocalPlayer.UserId))
+        end
+    end))
+
+    -- Row 3: Rig Config JSON Box + Save / Load
+    local jsonRow = Instance.new("Frame")
+    jsonRow.Size = UDim2.new(1, -18, 0, 28)
+    jsonRow.Position = UDim2.new(0, 9, 0, 280)
+    jsonRow.BackgroundTransparency = 1
+    jsonRow.Parent = frame
+
+    local jsonBox = Instance.new("TextBox")
+    jsonBox.Size = UDim2.new(1, -106, 1, 0)
+    jsonBox.Parent = jsonRow
+    styleTextBox(jsonBox, "Paste rig JSON here to load...")
+
+    local saveJsonBtn = makeSmallBtn(
+        jsonRow,
+        UDim2.new(0, 48, 1, 0),
+        UDim2.new(1, -100, 0, 0),
+        "Save",
+        Color3.fromRGB(46, 132, 92)
+    )
+
+    local loadJsonBtn = makeSmallBtn(
+        jsonRow,
+        UDim2.new(0, 48, 1, 0),
+        UDim2.new(1, -48, 0, 0),
+        "Load",
+        Color3.fromRGB(172, 114, 42)
+    )
+
+    local function submitJsonLoad()
+        local raw = jsonBox.Text:gsub("^%s+", ""):gsub("%s+$", "")
+        if raw ~= "" and loadRigFromJSON then
+            loadRigFromJSON(raw)
+        end
+    end
+
+    trackConn(jsonBox.FocusLost:Connect(function(enterPressed)
+        if enterPressed then submitJsonLoad() end
+    end))
+    trackConn(loadJsonBtn.MouseButton1Click:Connect(submitJsonLoad))
+    trackConn(saveJsonBtn.MouseButton1Click:Connect(function()
+        if exportRigToJSON then
+            local jsonStr = exportRigToJSON()
+            if jsonStr then
+                jsonBox.Text = jsonStr
+            end
+        end
+    end))
+
+    -- Control Buttons (4x2 Grid)
+    local buttonBar = Instance.new("Frame")
+    buttonBar.Size = UDim2.new(1, -18, 0, 124)
+    buttonBar.Position = UDim2.new(0, 9, 0, 316)
+    buttonBar.BackgroundTransparency = 1
+    buttonBar.Parent = frame
+
+    local grid = Instance.new("UIGridLayout")
+    grid.CellSize = UDim2.new(0.485, 0, 0, 26)
+    grid.CellPadding = UDim2.new(0.03, 0, 0, 6)
+    grid.Parent = buttonBar
+
+    local function makeActionBtn(text, color)
+        local btn = Instance.new("TextButton")
+        btn.BackgroundColor3 = color
+        btn.BorderSizePixel = 0
+        btn.Text = text
+        btn.TextColor3 = Color3.fromRGB(240, 244, 255)
+        btn.Font = Enum.Font.GothamSemibold
+        btn.TextSize = 11
+        btn.Parent = buttonBar
+
+        local c = Instance.new("UICorner")
+        c.CornerRadius = UDim.new(0, 6)
+        c.Parent = btn
+        return btn
+    end
+
+    local interceptBtn = makeActionBtn("Intercept: ON", Color3.fromRGB(46, 132, 92))
+    local sysPromptBtn = makeActionBtn("System Prompt", Color3.fromRGB(115, 72, 168))
+    local pauseBtn = makeActionBtn("Pause AI", Color3.fromRGB(52, 60, 82))
+    local autoModeBtn = makeActionBtn(
+        autoUseLLM and "Auto: LLM" or "Auto: Local",
+        autoUseLLM and Color3.fromRGB(55, 95, 125) or Color3.fromRGB(55, 115, 82)
+    )
+    local tpBtn = makeActionBtn("Summon Rig", Color3.fromRGB(48, 88, 145))
+    local emoteBtn = makeActionBtn("Dance / Wave", Color3.fromRGB(98, 62, 138))
+    local clearMemBtn = makeActionBtn("Clear Memory", Color3.fromRGB(80, 56, 56))
+    local pingBtn = makeActionBtn("Ping Server", Color3.fromRGB(64, 72, 92))
+
+    --==================================================
+    -- Custom System Prompt Menu (Action Hints Hidden & Locked)
+    --==================================================
+    local promptMenu = Instance.new("Frame")
+    promptMenu.Name = "SystemPromptMenu"
+    promptMenu.Size = UDim2.new(0, 344, 0, 258)
+    promptMenu.Position = isCompactScreen and UDim2.new(0.5, -135, 0.5, -100) or UDim2.new(0, 360, 0, 20)
+    promptMenu.BackgroundColor3 = Color3.fromRGB(18, 19, 24)
+    promptMenu.BackgroundTransparency = 0.04
+    promptMenu.BorderSizePixel = 0
+    promptMenu.Visible = false
+    promptMenu.Parent = gui
+
+    if isCompactScreen then
+        local menuScale = Instance.new("UIScale")
+        menuScale.Scale = 0.78
+        menuScale.Parent = promptMenu
+    end
+
+    local pmCorner = Instance.new("UICorner")
+    pmCorner.CornerRadius = UDim.new(0, 10)
+    pmCorner.Parent = promptMenu
+
+    local pmStroke = Instance.new("UIStroke")
+    pmStroke.Color = Color3.fromRGB(90, 75, 135)
+    pmStroke.Thickness = 1.2
+    pmStroke.Parent = promptMenu
+
+    local pmHeader = Instance.new("Frame")
+    pmHeader.Size = UDim2.new(1, 0, 0, 32)
+    pmHeader.BackgroundColor3 = Color3.fromRGB(32, 30, 46)
+    pmHeader.BorderSizePixel = 0
+    pmHeader.Parent = promptMenu
+
+    local pmHeaderCorner = Instance.new("UICorner")
+    pmHeaderCorner.CornerRadius = UDim.new(0, 10)
+    pmHeaderCorner.Parent = pmHeader
+
+    local pmTitle = Instance.new("TextLabel")
+    pmTitle.Size = UDim2.new(1, -40, 1, 0)
+    pmTitle.Position = UDim2.new(0, 10, 0, 0)
+    pmTitle.BackgroundTransparency = 1
+    pmTitle.Text = "Custom System Prompt"
+    pmTitle.TextColor3 = Color3.fromRGB(240, 242, 255)
+    pmTitle.TextXAlignment = Enum.TextXAlignment.Left
+    pmTitle.Font = Enum.Font.GothamBold
+    pmTitle.TextSize = 12
+    pmTitle.Parent = pmHeader
+
+    local pmCloseBtn = makeHeaderBtn(pmHeader, -26, "✕", Color3.fromRGB(165, 50, 60))
+    attachDrag(pmHeader, promptMenu)
+
+    local pmScroll = Instance.new("ScrollingFrame")
+    pmScroll.Size = UDim2.new(1, -18, 0, 152)
+    pmScroll.Position = UDim2.new(0, 9, 0, 40)
+    pmScroll.BackgroundColor3 = Color3.fromRGB(26, 28, 38)
+    pmScroll.BorderSizePixel = 0
+    pmScroll.ScrollBarThickness = 5
+    pmScroll.CanvasSize = UDim2.new(0, 0, 0, 0)
+    pmScroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
+    pmScroll.Parent = promptMenu
+
+    local pmScrollCorner = Instance.new("UICorner")
+    pmScrollCorner.CornerRadius = UDim.new(0, 6)
+    pmScrollCorner.Parent = pmScroll
+
+    local sysPromptBox = Instance.new("TextBox")
+    sysPromptBox.Size = UDim2.new(1, -6, 0, 152)
+    sysPromptBox.AutomaticSize = Enum.AutomaticSize.Y
+    sysPromptBox.BackgroundTransparency = 1
+    sysPromptBox.Text = customPersonaPrompt
+    sysPromptBox.PlaceholderText = "Describe your companion's personality & speaking style..."
+    sysPromptBox.PlaceholderColor3 = Color3.fromRGB(120, 126, 145)
+    sysPromptBox.TextColor3 = Color3.fromRGB(235, 240, 255)
+    sysPromptBox.TextXAlignment = Enum.TextXAlignment.Left
+    sysPromptBox.TextYAlignment = Enum.TextYAlignment.Top
+    sysPromptBox.TextWrapped = true
+    sysPromptBox.MultiLine = true
+    sysPromptBox.ClearTextOnFocus = false
+    sysPromptBox.Font = Enum.Font.Gotham
+    sysPromptBox.TextSize = 12
+    sysPromptBox.Parent = pmScroll
+
+    local pmPad = Instance.new("UIPadding")
+    pmPad.PaddingTop = UDim.new(0, 7)
+    pmPad.PaddingBottom = UDim.new(0, 7)
+    pmPad.PaddingLeft = UDim.new(0, 8)
+    pmPad.PaddingRight = UDim.new(0, 8)
+    pmPad.Parent = sysPromptBox
+
+    local pmStatus = Instance.new("TextLabel")
+    pmStatus.Size = UDim2.new(1, -18, 0, 18)
+    pmStatus.Position = UDim2.new(0, 9, 0, 198)
+    pmStatus.BackgroundTransparency = 1
+    pmStatus.Text = "Action hints are locked & auto-attached • Apply clears memory"
+    pmStatus.TextColor3 = Color3.fromRGB(160, 168, 190)
+    pmStatus.TextXAlignment = Enum.TextXAlignment.Left
+    pmStatus.Font = Enum.Font.Gotham
+    pmStatus.TextSize = 10
+    pmStatus.Parent = promptMenu
+
+    local pmBtnRow = Instance.new("Frame")
+    pmBtnRow.Size = UDim2.new(1, -18, 0, 28)
+    pmBtnRow.Position = UDim2.new(0, 9, 0, 220)
+    pmBtnRow.BackgroundTransparency = 1
+    pmBtnRow.Parent = promptMenu
+
+    local pmApplyBtn = makeSmallBtn(
+        pmBtnRow,
+        UDim2.new(0.62, -4, 1, 0),
+        UDim2.new(0, 0, 0, 0),
+        "Apply Prompt",
+        Color3.fromRGB(46, 132, 92)
+    )
+
+    local pmResetBtn = makeSmallBtn(
+        pmBtnRow,
+        UDim2.new(0.38, -2, 1, 0),
+        UDim2.new(0.62, 2, 0, 0),
+        "Reset Default",
+        Color3.fromRGB(95, 58, 62)
+    )
+
+    trackConn(sysPromptBtn.MouseButton1Click:Connect(function()
+        promptMenu.Visible = not promptMenu.Visible
+        if promptMenu.Visible then
+            sysPromptBox.Text = customPersonaPrompt
+        end
+    end))
+
+    trackConn(pmCloseBtn.MouseButton1Click:Connect(function()
+        promptMenu.Visible = false
+    end))
+
+    trackConn(pmApplyBtn.MouseButton1Click:Connect(function()
+        local entered = sysPromptBox.Text:gsub("^%s+", ""):gsub("%s+$", "")
+        if entered == "" then
+            pmStatus.Text = "Prompt cannot be empty — use Reset Default"
+            pmStatus.TextColor3 = Color3.fromRGB(240, 110, 110)
+            return
+        end
+        customPersonaPrompt = entered
+        if clearMemoryState then
+            clearMemoryState(false)
+        end
+        pmStatus.Text = "Custom prompt applied! (" .. tostring(#entered) .. " chars • actions locked)"
+        pmStatus.TextColor3 = Color3.fromRGB(80, 220, 120)
+        showLocalSystemEcho("[" .. CONFIG.NPC_NAME .. "] Custom system prompt applied (memory cleared).", "#C29BFF")
+    end))
+
+    trackConn(pmResetBtn.MouseButton1Click:Connect(function()
+        customPersonaPrompt = DEFAULT_USER_PROMPT
+        sysPromptBox.Text = DEFAULT_USER_PROMPT
+        if clearMemoryState then
+            clearMemoryState(false)
+        end
+        pmStatus.Text = "Reset to default prompt (memory cleared)"
+        pmStatus.TextColor3 = Color3.fromRGB(120, 180, 255)
+        showLocalSystemEcho("[" .. CONFIG.NPC_NAME .. "] System prompt reset to default.", "#82C8FF")
+    end))
+
+    return {
+        gui = gui,
+        frame = frame,
+        jsonBox = jsonBox,
+        promptMenu = promptMenu,
+        status = makeRow(38, "Status"),
+        server = makeRow(59, "Ollama Server"),
+        hook = makeRow(80, "Chat Intercept"),
+        rig = makeRow(101, "Avatar Rig"),
+        decision = makeRow(122, "Action"),
+        distance = makeRow(143, "Distance"),
+        memory = makeRow(164, "Memory Turns"),
+        chat = makeRow(185, "Chat State"),
+        interceptBtn = interceptBtn,
+        sysPromptBtn = sysPromptBtn,
+        pauseBtn = pauseBtn,
+        autoModeBtn = autoModeBtn,
+        tpBtn = tpBtn,
+        emoteBtn = emoteBtn,
+        clearMemBtn = clearMemBtn,
+        pingBtn = pingBtn
+    }
+end
+
+local ui = createDebugUI()
+
+setStatus = function(label, text, color)
+    if not label or not label.Parent then return end
+    label.Text = tostring(text or "—")
+    label.TextColor3 = color or Color3.new(1, 1, 1)
+end
+
+--==================================================
+-- Ollama Connection & Lean Request Runner
+--==================================================
+
+local function checkOllama()
+    if not requestFunc then
+        ollamaOnline = false
+        setStatus(ui.server, "NO HTTP", Color3.fromRGB(240, 80, 80))
+        return false
+    end
+
+    local t0 = os.clock()
+    local ok, response = pcall(function()
+        return requestFunc({
+            Url = OLLAMA_TAGS_URL,
+            Method = "GET",
+            Headers = buildHeaders(false)
+        })
+    end)
+
+    if not ok or not response then
+        ollamaOnline = false
+        setStatus(ui.server, "UNREACHABLE", Color3.fromRGB(240, 80, 80))
+        return false
+    end
+
+    if response.StatusCode and response.StatusCode >= 400 then
+        ollamaOnline = false
+        setStatus(ui.server, "HTTP " .. tostring(response.StatusCode), Color3.fromRGB(240, 80, 80))
+        warn("[LLMRig] /api/tags HTTP", response.StatusCode, tostring(response.Body):sub(1, 150))
+        return false
+    end
+
+    local decodeOk, data = pcall(function()
+        return HttpService:JSONDecode(response.Body or "")
+    end)
+
+    if not decodeOk or type(data) ~= "table" then
+        ollamaOnline = false
+        setStatus(ui.server, "BAD JSON", Color3.fromRGB(240, 80, 80))
+        return false
+    end
+
+    local modelFound = false
+    if type(data.models) == "table" then
+        for _, modelInfo in ipairs(data.models) do
+            local name = tostring(modelInfo.name or "")
+            if name == CONFIG.MODEL or name:find(CONFIG.MODEL, 1, true) then
+                modelFound = true
+                break
+            end
+        end
+    end
+
+    local ms = math.floor((os.clock() - t0) * 1000)
+    if modelFound then
+        ollamaOnline = true
+        setStatus(ui.server, "ONLINE (" .. ms .. "ms)", Color3.fromRGB(80, 220, 120))
+        return true
+    end
+
+    ollamaOnline = false
+    setStatus(ui.server, "MODEL MISSING", Color3.fromRGB(240, 200, 80))
+    return false
+end
+
+local function askOllama(messages, opts)
+    opts = opts or {}
+    if not requestFunc then
+        return nil, "NO HTTP", 0
+    end
+
+    if not opts.priority and not ollamaOnline then
+        return nil, "OFFLINE", 0
+    end
+
+    if llmBusy then
+        if not opts.priority then
+            return nil, "BUSY", 0
+        end
+        local waitStart = os.clock()
+        while llmBusy and isRunning and (os.clock() - waitStart < 15) do
+            task.wait(0.1)
+        end
+        if llmBusy or not isRunning then
+            return nil, "BUSY TIMEOUT", 0
+        end
+    end
+
+    local payload = {
+        model = CONFIG.MODEL,
+        messages = messages,
+        stream = false,
+        think = false,
+        keep_alive = CONFIG.KEEP_ALIVE,
+        options = {
+            num_ctx = CONFIG.NUM_CTX,
+            temperature = opts.temperature or CONFIG.CHAT_TEMPERATURE,
+            top_p = opts.topP or 0.9,
+            top_k = opts.topK or 40,
+            min_p = opts.minP or 0.06,
+            repeat_penalty = opts.repeatPenalty or 1.2,
+            repeat_last_n = 96,
+            presence_penalty = opts.presencePenalty or 0.6,
+            num_predict = opts.maxTokens or CONFIG.CHAT_MAX_TOKENS
+        }
+    }
+
+    local encodeOk, encodedBody = pcall(function()
+        return HttpService:JSONEncode(payload)
+    end)
+    if not encodeOk or not encodedBody then
+        return nil, "ENCODE ERR", 0
+    end
+
+    local t0 = os.clock()
+    llmBusy = true
+    local reqOk, response = pcall(function()
+        return requestFunc({
+            Url = OLLAMA_CHAT_URL,
+            Method = "POST",
+            Headers = buildHeaders(true),
+            Body = encodedBody
+        })
+    end)
+    llmBusy = false
+    local elapsed = os.clock() - t0
+
+    if not reqOk or not response then
+        warn("[LLMRig] HTTP error:", tostring(response))
+        setStatus(ui.server, "REQ FAIL", Color3.fromRGB(240, 80, 80))
+        return nil, "REQ FAIL", elapsed
+    end
+
+    if response.StatusCode and response.StatusCode >= 400 then
+        warn("[LLMRig] HTTP", response.StatusCode, tostring(response.Body):sub(1, 200))
+        setStatus(ui.server, "HTTP " .. tostring(response.StatusCode), Color3.fromRGB(240, 80, 80))
+        return nil, "HTTP " .. tostring(response.StatusCode), elapsed
+    end
+
+    if not response.Body or response.Body == "" then
+        return nil, "EMPTY BODY", elapsed
+    end
+
+    local decOk, data = pcall(function()
+        return HttpService:JSONDecode(response.Body)
+    end)
+    if not decOk or type(data) ~= "table" then
+        warn("[LLMRig] Bad JSON:", tostring(response.Body):sub(1, 200))
+        return nil, "BAD JSON", elapsed
+    end
+
+    if data.error then
+        warn("[LLMRig] Ollama API error:", tostring(data.error))
+        return nil, "API ERR", elapsed
+    end
+
+    if opts.priority then
+        local prefillSec = (type(data.prompt_eval_duration) == "number") and (data.prompt_eval_duration / 1e9) or 0
+        local genSec = (type(data.eval_duration) == "number") and (data.eval_duration / 1e9) or 0
+        local genTok = tonumber(data.eval_count) or 0
+        local tps = (genSec > 0) and (genTok / genSec) or 0
+        print(string.format(
+            "[LLMRig] %.2fs total | prefill %.2fs | gen %d tok in %.2fs (%.1f tok/s)",
+            elapsed, prefillSec, genTok, genSec, tps
+        ))
+    end
+
+    ollamaOnline = true
+    setStatus(ui.server, string.format("ONLINE (%.1fs)", elapsed), Color3.fromRGB(80, 220, 120))
+
+    local rawText = nil
+    if type(data.message) == "table" and data.message.content and data.message.content ~= "" then
+        rawText = data.message.content
+    elseif data.response and data.response ~= "" then
+        rawText = data.response
+    end
+
+    local cleaned = cleanLLMText(rawText)
+    if cleaned == "" then
+        if type(data.message) == "table" and data.message.thinking and data.message.thinking ~= "" then
+            warn("[LLMRig] Thinking consumed all tokens. Update Ollama or raise CHAT_MAX_TOKENS.")
+            return nil, "THINK OVERFLOW", elapsed
+        end
+        return nil, "EMPTY REPLY", elapsed
+    end
+
+    return cleaned, nil, elapsed
+end
+
+clearMemoryState = function(notify)
+    table.clear(chatMemory)
+    lastAssistantReply = ""
+    lastMemoryTimestamp = 0
+    setStatus(ui.memory, "0 / " .. CONFIG.MAX_MEMORY_TURNS, Color3.fromRGB(180, 180, 195))
+    if notify then
+        setStatus(ui.chat, "MEMORY CLEARED", Color3.fromRGB(120, 180, 255))
+    end
+end
+
+updateInterceptUI = function()
+    if chatInterceptEnabled then
+        ui.interceptBtn.Text = "Intercept: ON"
+        ui.interceptBtn.BackgroundColor3 = Color3.fromRGB(46, 132, 92)
+        if hookActive then
+            setStatus(ui.hook, "ON -> LLM (PRIV)", Color3.fromRGB(80, 220, 120))
+        else
+            setStatus(ui.hook, "ON -> LLM (PUB)", Color3.fromRGB(240, 200, 80))
+        end
+    else
+        ui.interceptBtn.Text = "Intercept: OFF"
+        ui.interceptBtn.BackgroundColor3 = Color3.fromRGB(68, 72, 90)
+        setStatus(ui.hook, "OFF (PUBLIC CHAT)", Color3.fromRGB(160, 175, 210))
+    end
+end
+
+-- Wire up HUD buttons
+trackConn(ui.interceptBtn.MouseButton1Click:Connect(function()
+    chatInterceptEnabled = not chatInterceptEnabled
+    updateInterceptUI()
+    if chatInterceptEnabled then
+        showLocalSystemEcho("[" .. CONFIG.NPC_NAME .. "] Chat Intercept ON — your chat is sent privately to " .. CONFIG.NPC_NAME .. ".", "#7CE0A0")
+    else
+        showLocalSystemEcho("[" .. CONFIG.NPC_NAME .. "] Chat Intercept OFF — Roblox chat goes to public server.", "#A8B8D8")
+    end
+end))
+
+trackConn(ui.pauseBtn.MouseButton1Click:Connect(function()
+    aiPaused = not aiPaused
+    ui.pauseBtn.Text = aiPaused and "Resume AI" or "Pause AI"
+    ui.pauseBtn.BackgroundColor3 = aiPaused
+        and Color3.fromRGB(48, 130, 82)
+        or Color3.fromRGB(52, 60, 82)
+    setStatus(ui.status, aiPaused and "PAUSED" or "RUNNING",
+        aiPaused and Color3.fromRGB(240, 200, 80) or Color3.fromRGB(80, 220, 120))
+end))
+
+trackConn(ui.autoModeBtn.MouseButton1Click:Connect(function()
+    autoUseLLM = not autoUseLLM
+    ui.autoModeBtn.Text = autoUseLLM and "Auto: LLM" or "Auto: Local"
+    ui.autoModeBtn.BackgroundColor3 = autoUseLLM
+        and Color3.fromRGB(55, 95, 125)
+        or Color3.fromRGB(55, 115, 82)
+end))
+
+trackConn(ui.tpBtn.MouseButton1Click:Connect(function()
+    if fakeRig and fakeRig.Parent then
+        teleportNearPlayer()
+    else
+        createRig()
+    end
+end))
+
+local nextEmoteToggle = false
+trackConn(ui.emoteBtn.MouseButton1Click:Connect(function()
+    nextEmoteToggle = not nextEmoteToggle
+    triggerEmote(nextEmoteToggle and "DANCE" or "WAVE")
+end))
+
+trackConn(ui.clearMemBtn.MouseButton1Click:Connect(function()
+    clearMemoryState(true)
+end))
+
+trackConn(ui.pingBtn.MouseButton1Click:Connect(function()
+    setStatus(ui.server, "PINGING...", Color3.fromRGB(240, 200, 80))
+    task.spawn(checkOllama)
+end))
+
+clearMemoryState(false)
+
+--==================================================
+-- Embedded Motor6D ACTION1 module
+--==================================================
+
+local ACTION1_ANIM = nil
+local ACTION2_ANIM = nil
+local ACTION3_ANIM = nil
+local EMBEDDED_ACTION1_ANIM = {
+	length = 4.283333,
+	loop = false,
+	tracks = {
+		["Head"] = {
+			{t=3.283333, cf=CFrame.new(0,0,0,1,0,0,0,1,0,0,0,1), style="Linear", dir="In"},
+			{t=4.283333, cf=CFrame.new(-0.0000019073486328125,9.5367431640625e-07,-9.5367431640625e-07,1,9.947598300641403e-14,-1.1368683772161603e-13,8.526512829121202e-14,0.8660253286361694,0.5000000596046448,-5.684341886080802e-14,-0.5000000596046448,0.8660253286361694), style="Linear", dir="In"},
+		},
+		["LeftLowerArm"] = {
+			{t=0.000000, cf=CFrame.new(0.000003814697265625,-0.0000057220458984375,-0.0000019073486328125,1,0,0,0,1,0,0,0,1), style="Linear", dir="In"},
+			{t=3.283333, cf=CFrame.new(0.000003814697265625,-0.0000057220458984375,-0.0000019073486328125,0.9962031841278076,-0.08407522737979889,0.02259889245033264,0.08705933392047882,0.9622504711151123,-0.2578672170639038,-0.00006549060344696045,0.2588557004928589,0.9659161567687988), style="Linear", dir="In"},
+		},
+		["LeftLowerLeg"] = {
+			{t=0.000000, cf=CFrame.new(0,0,0,1,0,0,0,1,0,0,0,1), style="Linear", dir="In"},
+		},
+		["LeftUpperArm"] = {
+			{t=0.000000, cf=CFrame.new(-0.000003814697265625,0.000003814697265625,-0.0000019073486328125,1,0,0,0,1,0,0,0,1), style="Linear", dir="In"},
+			{t=1.016667, cf=CFrame.new(-0.0000019073486328125,0,0.000002384185791015625,1,1.4551915228366852e-11,-2.1827872842550278e-11,7.275957614183426e-12,0.17364832758903503,-0.9848077893257141,-2.1827872842550278e-11,0.9848077297210693,0.17364832758903503), style="Linear", dir="In"},
+			{t=1.983333, cf=CFrame.new(-0.000003814697265625,-4.76837158203125e-07,9.5367431640625e-07,0.9999999403953552,2.9103830456733704e-11,-7.275957614183426e-12,7.275957614183426e-12,0.6428259611129761,0.7660120725631714,2.9103830456733704e-11,-0.7660121321678162,0.6428259611129761), style="Linear", dir="In"},
+			{t=3.283333, cf=CFrame.new(-0.000003814697265625,0.000003814697265625,-0.0000019073486328125,0.9397157430648804,-0.33030954003334045,-0.08848311007022858,0.1961667239665985,0.7326644062995911,-0.6517060399055481,0.2800931930541992,0.5950610637664795,0.7532922029495239), style="Linear", dir="In"},
+			{t=3.783333, cf=CFrame.new(-0.000003814697265625,0.000003337860107421875,-0.0000019073486328125,0.9592305421829224,0.2684168517589569,-0.08848218619823456,-0.25954002141952515,0.7126715779304504,-0.651719868183136,-0.11187370121479034,0.6481140851974487,0.7532811164855957), style="Linear", dir="In"},
+			{t=4.283333, cf=CFrame.new(0.022705078125,0.030282020568847656,-0.2990531921386719,0.6826465129852295,0.39974844455718994,0.6117149591445923,-0.5896813869476318,0.7957514524459839,0.13804402947425842,-0.4315902888774872,-0.4549524188041687,0.778940737247467), style="Linear", dir="In"},
+		},
+		["LeftUpperLeg"] = {
+			{t=0.000000, cf=CFrame.new(0,0,0,1,0,0,0,1,0,0,0,1), style="Linear", dir="In"},
+			{t=3.283333, cf=CFrame.new(0.0000019073486328125,-0.000014781951904296875,-0.0000057220458984375,1,-8.526512829121202e-14,-8.526512829121202e-14,-4.263256414560601e-14,0.7071067094802856,-0.7071067094802856,-5.684341886080802e-14,0.7071067094802856,0.7071067094802856), style="Linear", dir="In"},
+			{t=3.783333, cf=CFrame.new(-0.0000019073486328125,-0.00004291534423828125,-0.00003337860107421875,0.7660444378852844,0.6427875757217407,-6.935688134923623e-12,-0.4545370638370514,0.5416960716247559,-0.7070793509483337,-0.4545018672943115,0.541654109954834,0.7071341276168823), style="Linear", dir="In"},
+		},
+		["LowerTorso"] = {
+			{t=0.000000, cf=CFrame.new(0.0000019073486328125,0,0,1,2.842170943040401e-14,0,-2.842170943040401e-14,1,0,0,0,1), style="Linear", dir="In"},
+			{t=0.500000, cf=CFrame.new(0.0000019073486328125,0,0,-1,0,0,0,1,0,0,0,-1), style="Linear", dir="In"},
+			{t=1.016667, cf=CFrame.new(0.0000019073486328125,0,9.5367431640625e-07,-1,0.00006766716251149774,-0.0001172029587905854,-9.75781955236954e-19,0.8660253882408142,0.5,0.00013533432502299547,0.5,-0.8660253882408142), style="Linear", dir="In"},
+			{t=1.983333, cf=CFrame.new(-0.000194549560546875,-1.418373465538025,0.4470548629760742,1,-0.00009285125270253047,-0.00012059030996169895,-0.00010265192395308986,0.17349831759929657,-0.9848341941833496,0.0001123653055401519,0.9848341941833496,0.17349830269813538), style="Linear", dir="In"},
+			{t=3.283333, cf=CFrame.new(0.0000019073486328125,-1.5293242931365967,0.9971551895141602,1,2.842170943040401e-14,-2.842170943040401e-14,4.87890977618477e-19,0.7073847651481628,-0.7068287134170532,0,0.7068287134170532,0.7073847651481628), style="Linear", dir="In"},
+		},
+		["RightLowerArm"] = {
+			{t=0.000000, cf=CFrame.new(0,-0.0000019073486328125,0,1,5.960463056453591e-08,5.960464477539063e-08,-5.960463056453591e-08,1,0,-5.960464477539063e-08,-3.5527128317675537e-15,1), style="Linear", dir="In"},
+			{t=3.283333, cf=CFrame.new(0,-0.0000019073486328125,0,1.000000238418579,5.960464477539063e-08,5.960464477539063e-08,4.470348358154297e-08,0.9659256935119629,-0.2588190734386444,5.960464477539063e-08,0.2588188946247101,0.9659257531166077), style="Linear", dir="In"},
+		},
+		["RightLowerLeg"] = {
+			{t=0.000000, cf=CFrame.new(0,0,0,1,0,0,0,1,0,0,0,1), style="Linear", dir="In"},
+		},
+		["RightUpperArm"] = {
+			{t=0.000000, cf=CFrame.new(0,-7.152557373046875e-07,-9.5367431640625e-07,1,0,0,0,1,0,0,0,1), style="Linear", dir="In"},
+			{t=1.016667, cf=CFrame.new(0,-0.0000019073486328125,-0.000001430511474609375,1,1.4551915228366852e-11,-2.1827872842550278e-11,7.275957614183426e-12,0.17364832758903503,-0.9848077893257141,-2.1827872842550278e-11,0.9848077297210693,0.17364832758903503), style="Linear", dir="In"},
+			{t=1.700000, cf=CFrame.new(-9.5367431640625e-07,-0.0000057220458984375,-0.0000019073486328125,0.49995946884155273,-0.7500277161598206,-0.4330120086669922,0.1503310352563858,0.5675535202026367,-0.8094961643218994,0.8529019355773926,0.33962005376815796,0.39650607109069824), style="Linear", dir="In"},
+			{t=1.783333, cf=CFrame.new(0.5229349136352539,-0.19756364822387695,-0.0041904449462890625,-0.12351897358894348,-0.6885571479797363,-0.7145852446556091,-0.34666645526885986,0.7046708464622498,-0.6190809607505798,0.9298200607299805,0.17125439643859863,-0.3257398307323456), style="Linear", dir="In"},
+			{t=1.983333, cf=CFrame.new(-0.08383369445800781,-0.3743247985839844,-0.1522197723388672,0.8086901307106018,-0.18853653967380524,-0.5572022795677185,0.5064252614974976,0.7050429582595825,0.49643516540527344,0.2992553114891052,-0.6836434006690979,0.6656408309936523), style="Linear", dir="In"},
+			{t=3.283333, cf=CFrame.new(0,-7.152557373046875e-07,-9.5367431640625e-07,0.9063125252723694,0.4082159996032715,0.10934970527887344,-0.24243225157260895,0.7141472697257996,-0.6566726565361023,-0.34615635871887207,0.5686408877372742,0.7462056279182434), style="Linear", dir="In"},
+			{t=3.783333, cf=CFrame.new(0.0000019073486328125,-0.000002384185791015625,-0.0000019073486328125,0.9067139625549316,0.40753987431526184,0.10853845626115799,-0.2449345737695694,0.7183554768562317,-0.6511317491531372,-0.34333130717277527,0.5638058185577393,0.7511635422706604), style="Linear", dir="In"},
+			{t=4.283333, cf=CFrame.new(-0.0000057220458984375,-0.00000476837158203125,-0.0000019073486328125,0.7902525067329407,-0.4217383563518524,-0.44456449151039124,0.6098836064338684,0.611778974533081,0.5037546753883362,0.059522539377212524,-0.6692259311676025,0.7406710982322693), style="Linear", dir="In"},
+		},
+		["RightUpperLeg"] = {
+			{t=0.000000, cf=CFrame.new(0.0000019073486328125,-0.000001430511474609375,9.5367431640625e-07,1,-8.526512829121202e-14,-8.526512829121202e-14,8.526512829121202e-14,1,0,8.526512829121202e-14,-7.270142102516845e-27,1), style="Linear", dir="In"},
+			{t=3.283333, cf=CFrame.new(0.0000019073486328125,-0.000001430511474609375,9.5367431640625e-07,1,-8.526512829121202e-14,-8.526512829121202e-14,-4.263256414560601e-14,0.7071067094802856,-0.7071067094802856,-5.684341886080802e-14,0.7071067094802856,0.7071067094802856), style="Linear", dir="In"},
+			{t=3.783333, cf=CFrame.new(0.0000019073486328125,-9.5367431640625e-07,0,0.9999959468841553,0.00007223924330901355,-0.0027883490547537804,-0.0019984750542789698,0.7159320116043091,-0.6981672644615173,0.0019458336755633354,0.6981700658798218,0.7159292697906494), style="Linear", dir="In"},
+			{t=4.283333, cf=CFrame.new(0.0000019073486328125,-9.5367431640625e-07,0,0.642787516117096,-0.7660446166992188,-3.467512388333205e-11,0.541664719581604,0.4545105993747711,-0.7071207165718079,0.5416858196258545,0.4545283615589142,0.7070930600166321), style="Linear", dir="In"},
+		},
+		["UpperTorso"] = {
+			{t=0.000000, cf=CFrame.new(0,0,0,1,7.78543896018391e-15,0,-7.78543896018391e-15,1,0,0,0,1), style="Linear", dir="In"},
+			{t=1.016667, cf=CFrame.new(0,-2.384185791015625e-07,0,1,0,0,-9.75781955236954e-19,0.6427876353263855,0.7660444378852844,0,-0.7660444378852844,0.6427876353263855), style="Linear", dir="In"},
+			{t=3.283333, cf=CFrame.new(0,0,0,1,7.78543896018391e-15,0,2.842170943040401e-14,0.7071301341056824,0.7070833444595337,-2.842170943040401e-14,-0.7070833444595337,0.7071301341056824), style="Linear", dir="In"},
+			{t=4.283333, cf=CFrame.new(0,0,-9.5367431640625e-07,1,2.842170943040401e-14,1.1368683772161603e-13,8.526512829121202e-14,0.9961926937103271,-0.08717972040176392,-2.842170943040401e-14,0.08717972040176392,0.9961926937103271), style="Linear", dir="In"},
+		},
+	},
+}
+
+ACTION1_ANIM = EMBEDDED_ACTION1_ANIM
+local M6D = { joints = {}, conn = nil }
+
+local function decodeRemoteAnimation(data)
+    if type(data) ~= "table" or tonumber(data.length) == nil or tonumber(data.length) <= 0 or type(data.joints) ~= "table" then
+        return nil, "invalid animation schema"
+    end
+    local result = { length = tonumber(data.length), loop = data.loop == true, tracks = {} }
+    for joint, frames in pairs(data.joints) do
+        if type(joint) ~= "string" or type(frames) ~= "table" or #frames == 0 then return nil, "invalid joint frames" end
+        local out = {}
+        local previousT = -math.huge
+        for _, frame in ipairs(frames) do
+            if type(frame) ~= "table" or tonumber(frame.t) == nil or type(frame.cf) ~= "table" or #frame.cf ~= 12 then return nil, "invalid keyframe" end
+            local t = tonumber(frame.t)
+            if t < previousT then return nil, "keyframes out of order" end
+            previousT = t
+            local nums = {}
+            for i = 1, 12 do nums[i] = tonumber(frame.cf[i]); if not nums[i] then return nil, "invalid CFrame values" end end
+            table.insert(out, { t = t, cf = CFrame.new(table.unpack(nums)), style = frame.s or "Linear", dir = frame.d or "In" })
+        end
+        result.tracks[joint] = out
+    end
+    return result
+end
+
+loadRemoteAnimation = function(name, fallback)
+    local request = getRequestFunc()
+    if not request then return fallback, "NO HTTP" end
+    local ok, response = pcall(function()
+        return request({ Url = CONFIG.ANIMATION_MANIFEST_URL, Method = "GET", Headers = buildHeaders(false) })
+    end)
+    if not ok or not response or not response.Body or (response.StatusCode and response.StatusCode >= 400) then return fallback, "MANIFEST FETCH FAILED" end
+    local decodedOk, manifest = pcall(function() return HttpService:JSONDecode(response.Body) end)
+    if not decodedOk or type(manifest) ~= "table" or type(manifest.animations) ~= "table" then return fallback, "BAD MANIFEST" end
+    local path = manifest.animations[name]
+    if type(path) ~= "string" or path == "" then return fallback, "ANIMATION NOT FOUND" end
+    local fileOk, fileResponse = pcall(function() return request({ Url = CONFIG.ANIMATION_BASE_URL .. path, Method = "GET", Headers = buildHeaders(false) }) end)
+    if not fileOk or not fileResponse or not fileResponse.Body or (fileResponse.StatusCode and fileResponse.StatusCode >= 400) then return fallback, "ANIMATION FETCH FAILED" end
+    local jsonOk, data = pcall(function() return HttpService:JSONDecode(fileResponse.Body) end)
+    if not jsonOk then return fallback, "BAD ANIMATION JSON" end
+    local animation, err = decodeRemoteAnimation(data)
+    if not animation then return fallback, err end
+    return animation
+end
+local function sampleM6D(keys, t)
+    if t <= keys[1].t then return keys[1].cf end
+    for i = 1, #keys - 1 do
+        local x, y = keys[i], keys[i + 1]
+        if t < y.t then return x.cf:Lerp(y.cf, (t - x.t) / (y.t - x.t)) end
+    end
+    return keys[#keys].cf
+end
+function M6D.stop()
+    if M6D.conn then M6D.conn:Disconnect(); M6D.conn = nil end
+    for joint in M6D.joints do if joint.Parent then joint.Transform = CFrame.identity end end
+    M6D.joints = {}
+end
+function M6D.play(anim)
+    if not fakeRig or not anim then return false end
+    M6D.stop()
+    for _, obj in ipairs(fakeRig:GetDescendants()) do
+        if obj:IsA("Motor6D") and obj.Part1 and anim.tracks[obj.Part1.Name] then M6D.joints[obj] = anim.tracks[obj.Part1.Name] end
+    end
+    if not next(M6D.joints) then warn("[M6D] No matching Motor6D joints"); return false end
+    local t = 0
+    local signal = RunService.PreSimulation or RunService.Heartbeat
+    M6D.conn = signal:Connect(function(dt)
+        t += dt
+        local now = math.min(t, anim.length)
+        for joint, keys in M6D.joints do if joint.Parent then joint.Transform = sampleM6D(keys, now) end end
+        if t >= anim.length then
+            -- Disconnect without resetting transforms: ACTION1 holds its final pose.
+            M6D.conn:Disconnect()
+            M6D.conn = nil
+            currentAction = "ACTION1"
+        end
+    end)
+    return true
+end
+
+task.spawn(function()
+    local remoteAnimation, remoteError = loadRemoteAnimation("ACTION1", EMBEDDED_ACTION1_ANIM)
+    ACTION1_ANIM = remoteAnimation
+    if remoteError then warn("[LLMRig] Remote ACTION1 unavailable; using embedded fallback:", remoteError) end
+    local action2 = loadRemoteAnimation("ACTION2", nil)
+    local action3 = loadRemoteAnimation("ACTION3", nil)
+    ACTION2_ANIM = action2
+    ACTION3_ANIM = action3
+    print("[LLMRig] Remote animations loaded:", ACTION1_ANIM ~= nil, ACTION2_ANIM ~= nil, ACTION3_ANIM ~= nil)
+end)
+
+--==================================================
+-- Animation Controller (R15 & R6)
+--==================================================
+
+local ANIM_IDS = {
+    R15 = {
+        IDLE = "rbxassetid://507766666", WALK = "rbxassetid://507777826",
+        RUN = "rbxassetid://507767714", JUMP = "rbxassetid://507765000",
+        FALL = "rbxassetid://507767968", WAVE = "rbxassetid://507770239",
+        DANCE = "rbxassetid://507771019", SIT = "rbxassetid://2506281703"
+    },
+    R6 = {
+        IDLE = "rbxassetid://180435571", WALK = "rbxassetid://180426354",
+        RUN = "rbxassetid://180426354", JUMP = "rbxassetid://125750702",
+        FALL = "rbxassetid://180436148", WAVE = "rbxassetid://128777973",
+        DANCE = "rbxassetid://182435998", SIT = "rbxassetid://178130996"
+    }
+}
+
+local function setupAnimations()
+    table.clear(animTracks)
+    activeEmoteTrack = nil
+    currentLocomotion = nil
+    if not fakeHumanoid then return end
+    local animator = fakeHumanoid:FindFirstChildOfClass("Animator")
+    if not animator then
+        animator = Instance.new("Animator")
+        animator.Parent = fakeHumanoid
+    end
+    local rigSet = isR15 and ANIM_IDS.R15 or ANIM_IDS.R6
+    for name, assetId in pairs(rigSet) do
+        local anim = Instance.new("Animation")
+        anim.AnimationId = assetId
+        local ok, track = pcall(function() return animator:LoadAnimation(anim) end)
+        anim:Destroy()
+        if ok and track then
+            track.Looped = (name == "IDLE" or name == "WALK" or name == "RUN" or name == "SIT" or name == "DANCE")
+            track.Priority = (name == "WAVE" or name == "DANCE" or name == "SIT") and Enum.AnimationPriority.Action
+                or ((name == "JUMP" or name == "FALL") and Enum.AnimationPriority.Movement or Enum.AnimationPriority.Core)
+            animTracks[name] = track
+        end
+    end
+    if animTracks.IDLE then
+        animTracks.IDLE:Play(0.2)
+        currentLocomotion = "IDLE"
+    end
+end
+
+local function stopEmote()
+    if activeEmoteTrack then
+        pcall(function() activeEmoteTrack:Stop(0.2) end)
+        activeEmoteTrack = nil
+    end
+    if fakeHumanoid and fakeHumanoid.Sit then fakeHumanoid.Sit = false end
+end
+
+local function playLocomotion(name, speedScale)
+    if currentLocomotion == name then
+        if animTracks[name] and speedScale then animTracks[name]:AdjustSpeed(speedScale) end
+        return
+    end
+    if currentLocomotion and animTracks[currentLocomotion] then animTracks[currentLocomotion]:Stop(0.18) end
+    currentLocomotion = name
+    local track = animTracks[name]
+    if track then
+        track:Play(0.18)
+        if speedScale then track:AdjustSpeed(speedScale) end
+    end
+end
+
+triggerEmote = function(emoteName)
+    if not fakeHumanoid or not fakeRoot then return end
+    stopEmote()
+    currentTarget = nil
+    lastStuckPos = nil
+    stuckStrikes = 0
+
+    local actionAnim = ({ ACTION1 = ACTION1_ANIM, ACTION2 = ACTION2_ANIM, ACTION3 = ACTION3_ANIM })[emoteName]
+    if actionAnim then
+        if M6D.play(actionAnim) then
+            currentAction = emoteName
+            setStatus(ui.decision, emoteName, Color3.fromRGB(170, 140, 255))
+        else
+            setStatus(ui.decision, emoteName .. " FAILED", Color3.fromRGB(240, 80, 80))
+        end
+        return
+    end
+
+    if emoteName == "JUMP" then
+        currentAction = "JUMP"
+        fakeHumanoid.Jump = true
+        pcall(function() fakeHumanoid:ChangeState(Enum.HumanoidStateType.Jumping) end)
+        if animTracks.JUMP then animTracks.JUMP:Play(0.1) end
+        setStatus(ui.decision, "JUMP", Color3.fromRGB(170, 140, 255))
+        task.delay(1.1, function()
+            if isRunning and currentAction == "JUMP" then currentAction = "LOOK" end
+        end)
+        return
+    end
+
+    fakeHumanoid:MoveTo(fakeRoot.Position)
+    local track = animTracks[emoteName]
+    if track and (emoteName == "WAVE" or emoteName == "DANCE" or emoteName == "SIT") then
+        currentAction = emoteName
+        activeEmoteTrack = track
+        track:Play(0.15)
+        setStatus(ui.decision, emoteName, Color3.fromRGB(170, 140, 255))
+    end
+end
+
+--==================================================
+-- Visual Warp FX
+--==================================================
+
+local function playWarpFlash()
+    if not fakeRig or not fakeRig.Parent then return end
+
+    local highlight = Instance.new("Highlight")
+    highlight.FillColor = Color3.fromRGB(110, 195, 255)
+    highlight.OutlineColor = Color3.fromRGB(220, 240, 255)
+    highlight.FillTransparency = 0.15
+    highlight.OutlineTransparency = 0
+    highlight.Parent = fakeRig
+
+    local tween = TweenService:Create(
+        highlight,
+        TweenInfo.new(0.65, Enum.EasingStyle.Quad, Enum.EasingDirection.Out),
+        { FillTransparency = 1, OutlineTransparency = 1 }
+    )
+    tween:Play()
+    tween.Completed:Connect(function()
+        highlight:Destroy()
+    end)
+end
+
+--==================================================
+-- Full Rig Config Save / Load (Single JSON)
+--==================================================
+
+local DESC_NUMERIC_FIELDS = {
+    "Shirt", "Pants", "GraphicTShirt", "Face",
+    "Head", "Torso", "LeftArm", "RightArm", "LeftLeg", "RightLeg",
+    "BodyTypeScale", "DepthScale", "HeadScale", "HeightScale", "ProportionScale", "WidthScale",
+    "ClimbAnimation", "FallAnimation", "IdleAnimation", "JumpAnimation",
+    "MoodAnimation", "RunAnimation", "SwimAnimation", "WalkAnimation"
+}
+
+local DESC_COLOR_FIELDS = {
+    "HeadColor", "TorsoColor", "LeftArmColor", "RightArmColor", "LeftLegColor", "RightLegColor"
+}
+
+local DESC_LEGACY_ACCESSORY_FIELDS = {
+    "BackAccessory", "FaceAccessory", "FrontAccessory", "HairAccessory",
+    "HatAccessory", "NeckAccessory", "ShouldersAccessory", "WaistAccessory"
+}
+
+local function setActiveCustomDesc(newDesc)
+    if activeCustomDesc and activeCustomDesc ~= newDesc then
+        pcall(function() activeCustomDesc:Destroy() end)
+    end
+    activeCustomDesc = newDesc
+end
+
+local function colorToRGBTable(c)
+    if typeof(c) ~= "Color3" then return nil end
+    return { math.round(c.R * 255), math.round(c.G * 255), math.round(c.B * 255) }
+end
+
+local function rgbTableToColor(t)
+    if type(t) ~= "table" then return nil end
+    local r = tonumber(t[1] or t.r or t.R)
+    local g = tonumber(t[2] or t.g or t.G)
+    local b = tonumber(t[3] or t.b or t.B)
+    if r and g and b then
+        return Color3.fromRGB(math.clamp(r, 0, 255), math.clamp(g, 0, 255), math.clamp(b, 0, 255))
+    end
+    return nil
+end
+
+exportRigToJSON = function()
+    if not fakeHumanoid or not fakeRig then
+        setStatus(ui.rig, "NO RIG TO SAVE", Color3.fromRGB(240, 80, 80))
+        return nil
+    end
+
+    local okDesc, desc = pcall(function()
+        return fakeHumanoid:GetAppliedDescription()
+    end)
+
+    if not okDesc or not desc then
+        okDesc, desc = pcall(function()
+            return Players:GetHumanoidDescriptionFromUserId(targetAvatarUserId)
+        end)
+    end
+
+    if not okDesc or not desc then
+        setStatus(ui.rig, "EXPORT FAILED", Color3.fromRGB(240, 80, 80))
+        return nil
+    end
+
+    local configData = {
+        AvatarName = targetAvatarName,
+        RigType = (fakeHumanoid.RigType == Enum.HumanoidRigType.R6) and "R6" or "R15"
+    }
+
+    for _, field in ipairs(DESC_NUMERIC_FIELDS) do
+        local ok, val = pcall(function() return desc[field] end)
+        if ok and type(val) == "number" then
+            configData[field] = val
+        end
+    end
+
+    for _, field in ipairs(DESC_COLOR_FIELDS) do
+        local ok, val = pcall(function() return desc[field] end)
+        if ok and typeof(val) == "Color3" then
+            configData[field] = colorToRGBTable(val)
+        end
+    end
+
+    local accOk, accList = pcall(function()
+        return desc:GetAccessories(true)
+    end)
+
+    if accOk and type(accList) == "table" and #accList > 0 then
+        local serialized = {}
+        for _, item in ipairs(accList) do
+            if type(item) == "table" and item.AssetId then
+                local entry = {
+                    AssetId = tonumber(item.AssetId),
+                    AccessoryType = (typeof(item.AccessoryType) == "EnumItem")
+                        and item.AccessoryType.Name
+                        or tostring(item.AccessoryType or "Hat"),
+                    IsLayered = item.IsLayered == true
+                }
+                if item.Order ~= nil then entry.Order = tonumber(item.Order) end
+                if item.Puffiness ~= nil then entry.Puffiness = tonumber(item.Puffiness) end
+                table.insert(serialized, entry)
+            end
+        end
+        configData.Accessories = serialized
+    else
+        for _, field in ipairs(DESC_LEGACY_ACCESSORY_FIELDS) do
+            local ok, val = pcall(function() return desc[field] end)
+            if ok and type(val) == "string" and val ~= "" then
+                configData[field] = val
+            end
+        end
+    end
+
+    local encOk, jsonStr = pcall(function()
+        return HttpService:JSONEncode(configData)
+    end)
+
+    if not encOk or not jsonStr then
+        setStatus(ui.rig, "JSON ENCODE ERR", Color3.fromRGB(240, 80, 80))
+        return nil
+    end
+
+    local copied = false
+    if type(clipboardFunc) == "function" then
+        copied = pcall(clipboardFunc, jsonStr)
+    end
+
+    print("[LLMRig] Saved Rig JSON:\n" .. jsonStr)
+    setStatus(ui.rig, copied and "JSON COPIED!" or "JSON IN BOX", Color3.fromRGB(80, 220, 120))
+    showLocalSystemEcho(
+        "[" .. CONFIG.NPC_NAME .. "] Rig JSON saved" .. (copied and " & copied to clipboard!" or " to HUD box (also printed in F9)."),
+        "#7CE0A0"
+    )
+
+    return jsonStr
+end
+
+loadRigFromJSON = function(rawJson)
+    if isMorphing or not isRunning then return end
+    if type(rawJson) ~= "string" or rawJson == "" then return end
+
+    local decOk, data = pcall(function()
+        return HttpService:JSONDecode(rawJson)
+    end)
+
+    if not decOk or type(data) ~= "table" then
+        setStatus(ui.rig, "INVALID JSON", Color3.fromRGB(240, 80, 80))
+        showLocalSystemEcho("[" .. CONFIG.NPC_NAME .. "] Invalid rig JSON format.", "#F06060")
+        return
+    end
+
+    isMorphing = true
+    setStatus(ui.rig, "LOADING JSON...", Color3.fromRGB(240, 200, 80))
+
+    task.spawn(function()
+        local desc = Instance.new("HumanoidDescription")
+
+        for _, field in ipairs(DESC_NUMERIC_FIELDS) do
+            local v = data[field]
+            if v ~= nil then
+                local num = tonumber(v)
+                if num then
+                    pcall(function() desc[field] = num end)
+                end
+            end
+        end
+
+        for _, field in ipairs(DESC_COLOR_FIELDS) do
+            local col = rgbTableToColor(data[field])
+            if col then
+                pcall(function() desc[field] = col end)
+            end
+        end
+
+        if type(data.Accessories) == "table" then
+            local rebuilt = {}
+            for _, item in ipairs(data.Accessories) do
+                if type(item) == "table" and tonumber(item.AssetId) then
+                    local accEnum = Enum.AccessoryType.Hat
+                    if type(item.AccessoryType) == "string" then
+                        local okEnum, resolved = pcall(function()
+                            return Enum.AccessoryType[item.AccessoryType]
+                        end)
+                        if okEnum and resolved then
+                            accEnum = resolved
+                        end
+                    end
+
+                    local entry = {
+                        AssetId = tonumber(item.AssetId),
+                        AccessoryType = accEnum,
+                        IsLayered = item.IsLayered == true
+                    }
+                    if tonumber(item.Order) then entry.Order = tonumber(item.Order) end
+                    if tonumber(item.Puffiness) then entry.Puffiness = tonumber(item.Puffiness) end
+                    table.insert(rebuilt, entry)
+                end
+            end
+
+            pcall(function()
+                desc:SetAccessories(rebuilt, true)
+            end)
+        else
+            for _, field in ipairs(DESC_LEGACY_ACCESSORY_FIELDS) do
+                local v = data[field]
+                if v ~= nil then
+                    pcall(function() desc[field] = tostring(v) end)
+                end
+            end
+        end
+
+        local rigTypeStr = tostring(data.RigType or "R15"):upper()
+        local rigType = (rigTypeStr == "R6") and Enum.HumanoidRigType.R6 or Enum.HumanoidRigType.R15
+
+        setActiveCustomDesc(desc)
+        activeCustomRigType = rigType
+        targetAvatarName = tostring(data.AvatarName or "Custom JSON")
+
+        local savedCF = (fakeRoot and fakeRoot.Parent) and fakeRoot.CFrame or nil
+        local spawned = createRig(savedCF)
+
+        if spawned then
+            showLocalSystemEcho("[" .. CONFIG.NPC_NAME .. "] Loaded rig JSON (" .. targetAvatarName .. ")!", "#F0C27B")
+        else
+            setActiveCustomDesc(nil)
+            setStatus(ui.rig, "JSON LOAD FAILED", Color3.fromRGB(240, 80, 80))
+        end
+
+        isMorphing = false
+    end)
+end
+
+--==================================================
+-- Rig Creation, Teleport & Player Avatar Mocking
+--==================================================
+
+teleportNearPlayer = function()
+    if not fakeRoot or not rootPart then return end
+
+    local spawnPos = rootPart.Position + rootPart.CFrame.LookVector * 7 + Vector3.new(0, 1.5, 0)
+    local lookTarget = Vector3.new(rootPart.Position.X, spawnPos.Y, rootPart.Position.Z)
+
+    if (lookTarget - spawnPos).Magnitude > 0.1 then
+        fakeRoot.CFrame = CFrame.lookAt(spawnPos, lookTarget)
+    else
+        fakeRoot.CFrame = CFrame.new(spawnPos)
+    end
+
+    fakeRoot.AssemblyLinearVelocity = Vector3.zero
+    currentWaypoints = {}
+    currentWaypointIndex = 1
+    lastStuckPos = nil
+    stuckStrikes = 0
+    playWarpFlash()
+end
+
+createRig = function(preserveCFrame)
+    if fakeRig and fakeRig.Parent then
+        fakeRig:Destroy()
+    end
+    local staleRig = workspace:FindFirstChild("LLM_FakeRig")
+    if staleRig then
+        staleRig:Destroy()
+    end
+
+    local ok, result
+    if activeCustomDesc then
+        local descClone = activeCustomDesc:Clone()
+        ok, result = pcall(function()
+            return Players:CreateHumanoidModelFromDescription(descClone, activeCustomRigType)
+        end)
+        if not ok or not result then
+            ok, result = pcall(function()
+                return Players:CreateHumanoidModelFromDescriptionAsync(descClone, activeCustomRigType)
+            end)
+        end
+        pcall(function() descClone:Destroy() end)
+    else
+        ok, result = pcall(function()
+            return Players:CreateHumanoidModelFromUserId(targetAvatarUserId)
+        end)
+    end
+
+    if not ok or not result then
+        setStatus(ui.rig, "SPAWN FAILED", Color3.fromRGB(240, 80, 80))
+        setStatus(ui.status, "RIG FAILED", Color3.fromRGB(240, 80, 80))
+        return false
+    end
+
+    fakeRig = result
+    fakeRig.Name = "LLM_FakeRig"
+    fakeRig.Parent = workspace
+
+    fakeRoot = fakeRig:WaitForChild("HumanoidRootPart")
+    fakeHumanoid = fakeRig:WaitForChild("Humanoid")
+    fakeHead = fakeRig:FindFirstChild("Head")
+
+    isR15 = (fakeHumanoid.RigType == Enum.HumanoidRigType.R15)
+
+    neckJoint = nil
+    neckBaseC0 = nil
+    if isR15 then
+        local upperTorso = fakeRig:FindFirstChild("UpperTorso")
+        neckJoint = upperTorso and upperTorso:FindFirstChild("Neck")
+            or (fakeHead and fakeHead:FindFirstChild("Neck"))
+    else
+        local torso = fakeRig:FindFirstChild("Torso")
+        if torso then
+            neckJoint = torso:FindFirstChild("Neck")
+        end
+    end
+    if neckJoint and neckJoint:IsA("Motor6D") then
+        neckBaseC0 = neckJoint.C0
+    else
+        neckJoint = nil
+    end
+
+    for _, obj in ipairs(fakeRig:GetDescendants()) do
+        if obj:IsA("BasePart") and obj:FindFirstAncestorOfClass("Accessory") then
+            obj.CanCollide = false
+            obj.Massless = true
+        end
+    end
+
+    fakeHumanoid.WalkSpeed = CONFIG.WALK_SPEED
+    fakeHumanoid.JumpPower = CONFIG.JUMP_POWER
+    fakeHumanoid.AutoRotate = true
+    fakeHumanoid.DisplayDistanceType = Enum.HumanoidDisplayDistanceType.None
+
+    fakeHumanoid.Running:Connect(function(speed)
+        if not isRunning or not fakeHumanoid then return end
+        if speed > 0.8 then
+            stopEmote()
+            if speed > CONFIG.WALK_SPEED + 2.5 then
+                playLocomotion("RUN", speed / 16)
+            else
+                playLocomotion("WALK", speed / 12)
+            end
+        else
+            playLocomotion("IDLE", 1)
+        end
+    end)
+
+    fakeHumanoid.StateChanged:Connect(function(_, newState)
+        if not isRunning then return end
+        if newState == Enum.HumanoidStateType.Jumping then
+            stopEmote()
+            playLocomotion("JUMP", 1)
+        elseif newState == Enum.HumanoidStateType.Freefall then
+            playLocomotion("FALL", 1)
+        end
+    end)
+
+    setupAnimations()
+
+    if preserveCFrame then
+        fakeRoot.CFrame = preserveCFrame
+        fakeRoot.AssemblyLinearVelocity = Vector3.zero
+        currentWaypoints = {}
+        currentWaypointIndex = 1
+        lastStuckPos = nil
+        stuckStrikes = 0
+        playWarpFlash()
+    else
+        teleportNearPlayer()
+    end
+
+    setStatus(
+        ui.rig,
+        string.format("%s (%s)", targetAvatarName, isR15 and "R15" or "R6"),
+        Color3.fromRGB(80, 220, 120)
+    )
+    setStatus(ui.status, aiPaused and "PAUSED" or "RUNNING",
+        aiPaused and Color3.fromRGB(240, 200, 80) or Color3.fromRGB(80, 220, 120))
+
+    return true
+end
+
+morphToPlayer = function(query)
+    if isMorphing or not isRunning then return end
+    query = tostring(query or ""):gsub("^%s+", ""):gsub("%s+$", "")
+    if query == "" then return end
+
+    isMorphing = true
+    setStatus(ui.rig, "LOOKING UP...", Color3.fromRGB(240, 200, 80))
+
+    task.spawn(function()
+        local resolvedId = nil
+        local resolvedName = nil
+        local lowerQuery = query:lower()
+
+        if lowerQuery == "me" or lowerQuery == "self" then
+            resolvedId = LocalPlayer.UserId
+            resolvedName = LocalPlayer.Name
+        end
+
+        if not resolvedId then
+            local asNum = tonumber(query)
+            if asNum and asNum > 0 and math.floor(asNum) == asNum then
+                resolvedId = asNum
+                local okName, nameRes = pcall(function()
+                    return Players:GetNameFromUserIdAsync(asNum)
+                end)
+                resolvedName = (okName and nameRes) or ("ID:" .. tostring(asNum))
+            end
+        end
+
+        if not resolvedId then
+            for _, plr in ipairs(Players:GetPlayers()) do
+                if plr.Name:lower() == lowerQuery or plr.DisplayName:lower() == lowerQuery then
+                    resolvedId = plr.UserId
+                    resolvedName = plr.Name
+                    break
+                end
+            end
+        end
+
+        if not resolvedId then
+            for _, plr in ipairs(Players:GetPlayers()) do
+                if plr.Name:lower():sub(1, #lowerQuery) == lowerQuery
+                    or plr.DisplayName:lower():sub(1, #lowerQuery) == lowerQuery then
+                    resolvedId = plr.UserId
+                    resolvedName = plr.Name
+                    break
+                end
+            end
+        end
+
+        if not resolvedId then
+            local okId, uid = pcall(function()
+                return Players:GetUserIdFromNameAsync(query)
+            end)
+            if okId and type(uid) == "number" and uid > 0 then
+                resolvedId = uid
+                local okName, canonical = pcall(function()
+                    return Players:GetNameFromUserIdAsync(uid)
+                end)
+                resolvedName = (okName and canonical) or query
+            end
+        end
+
+        if not isRunning then
+            isMorphing = false
+            return
+        end
+
+        if not resolvedId then
+            setStatus(ui.rig, "USER NOT FOUND", Color3.fromRGB(240, 80, 80))
+            showLocalSystemEcho("[" .. CONFIG.NPC_NAME .. "] Could not find Roblox user: " .. query, "#F06060")
+            isMorphing = false
+            return
+        end
+
+        setActiveCustomDesc(nil)
+        targetAvatarUserId = resolvedId
+        targetAvatarName = resolvedName
+
+        local savedCF = (fakeRoot and fakeRoot.Parent) and fakeRoot.CFrame or nil
+        local spawned = createRig(savedCF)
+
+        if spawned then
+            showLocalSystemEcho("[" .. CONFIG.NPC_NAME .. "] Morphed into " .. resolvedName .. "!", "#C29BFF")
+        end
+
+        isMorphing = false
+    end)
+end
+
+--==================================================
+-- Chat Bubbles
+--==================================================
+
+local function showBubble(message)
+    if not fakeHead or not fakeHead.Parent then return end
+
+    message = tostring(message or ""):gsub("%s+", " "):gsub("^%s+", ""):gsub("%s+$", "")
+    message = message:sub(1, 180)
+    if message == "" then return end
+
+    if isModernChat then
+        pcall(function()
+            TextChatService:DisplayBubble(fakeHead, message)
+        end)
+    else
+        pcall(function()
+            ChatService:Chat(fakeHead, message, Enum.ChatColor.Blue)
+        end)
+    end
+end
+
+--==================================================
+-- Procedural Head Tracking & Safe Facing
+--==================================================
+
+local function updateHeadTracking(dt)
+    if not neckJoint or not neckBaseC0 or not fakeRoot or not character then
+        return
+    end
+
+    local targetHead = character:FindFirstChild("Head") or rootPart
+    if not targetHead then return end
+
+    local dist = (targetHead.Position - fakeRoot.Position).Magnitude
+    local desiredC0 = neckBaseC0
+
+    if dist < 38 and dist > 1.5 then
+        local localDir = fakeRoot.CFrame:PointToObjectSpace(targetHead.Position)
+        if localDir.Z < 0.6 then
+            local yaw = math.clamp(math.atan2(-localDir.X, -localDir.Z), -0.85, 0.85)
+            local horiz = math.sqrt(localDir.X * localDir.X + localDir.Z * localDir.Z)
+            local pitch = math.clamp(math.atan2(localDir.Y, horiz), -0.42, 0.42)
+
+            if isR15 then
+                desiredC0 = neckBaseC0 * CFrame.Angles(pitch, yaw, 0)
+            else
+                desiredC0 = neckBaseC0 * CFrame.Angles(-pitch, 0, yaw)
+            end
+        end
+    end
+
+    neckJoint.C0 = neckJoint.C0:Lerp(desiredC0, math.clamp(dt * 8, 0, 1))
+end
+
+local function facePlayerSmooth(dt)
+    if not fakeRoot then return end
+    local playerPos = getRootPos(character)
+    if not playerPos then return end
+
+    local lookPos = Vector3.new(playerPos.X, fakeRoot.Position.Y, playerPos.Z)
+    if (lookPos - fakeRoot.Position).Magnitude > 0.1 then
+        local goalCF = CFrame.lookAt(fakeRoot.Position, lookPos)
+        fakeRoot.CFrame = fakeRoot.CFrame:Lerp(goalCF, math.clamp((dt or 0.1) * 7, 0, 1))
+    end
+end
+
+--==================================================
+-- Async Pathfinding & Movement
+--==================================================
+
+local function makeWanderTarget()
+    if not fakeRoot then return nil end
+    local anchor = getRootPos(character) or fakeRoot.Position
+    local angle = math.random() * math.pi * 2
+    local dist = math.random(7, CONFIG.WANDER_RADIUS)
+    return anchor + Vector3.new(math.cos(angle) * dist, 0, math.sin(angle) * dist)
+end
+
+local function computePathAsync(destination)
+    if isComputingPath or not fakeRoot or not destination then return end
+    isComputingPath = true
+
+    local origin = fakeRoot.Position
+    task.spawn(function()
+        local path = PathfindingService:CreatePath({
+            AgentRadius = 2.2,
+            AgentHeight = 5.5,
+            AgentCanJump = true,
+            AgentJumpHeight = 7,
+            AgentMaxSlope = 40
+        })
+
+        local ok = pcall(function()
+            path:ComputeAsync(origin, destination)
+        end)
+
+        if isRunning and ok and path.Status == Enum.PathStatus.Success then
+            currentWaypoints = path:GetWaypoints()
+            currentWaypointIndex = 2
+        else
+            currentWaypoints = {}
+            currentWaypointIndex = 1
+        end
+
+        isComputingPath = false
+    end)
+end
+
+local function stepMovement(destination)
+    if not fakeHumanoid or not fakeRoot or not destination then return end
+
+    local now = os.clock()
+    if now - lastMoveUpdate < CONFIG.MOVE_UPDATE_RATE then
+        return
+    end
+    lastMoveUpdate = now
+
+    local flatDist = (Vector3.new(destination.X, fakeRoot.Position.Y, destination.Z) - fakeRoot.Position).Magnitude
+    if flatDist < 2.2 then
+        currentWaypoints = {}
+        lastStuckPos = nil
+        stuckStrikes = 0
+        fakeHumanoid:MoveTo(fakeRoot.Position)
+        return
+    end
+
+    fakeHumanoid.WalkSpeed = (flatDist > CONFIG.SPRINT_DISTANCE) and CONFIG.RUN_SPEED or CONFIG.WALK_SPEED
+
+    if now - lastStuckCheck >= 1.2 then
+        if lastStuckPos and (fakeRoot.Position - lastStuckPos).Magnitude < 1.1 then
+            stuckStrikes += 1
+            fakeHumanoid.Jump = true
+            computePathAsync(destination)
+            if stuckStrikes >= 3 then
+                teleportNearPlayer()
+            end
+        else
+            stuckStrikes = 0
+        end
+        lastStuckPos = fakeRoot.Position
+        lastStuckCheck = now
+    end
+
+    if now - lastPathUpdate >= CONFIG.PATH_UPDATE_RATE then
+        lastPathUpdate = now
+        computePathAsync(destination)
+    end
+
+    local wp = currentWaypoints[currentWaypointIndex]
+    if wp then
+        if (fakeRoot.Position - wp.Position).Magnitude < 3.2 then
+            currentWaypointIndex += 1
+            wp = currentWaypoints[currentWaypointIndex]
+        end
+        if wp then
+            if wp.Action == Enum.PathWaypointAction.Jump then
+                fakeHumanoid.Jump = true
+            end
+            fakeHumanoid:MoveTo(wp.Position)
+            return
+        end
+    end
+
+    fakeHumanoid:MoveTo(destination)
+end
+
+--==================================================
+-- Short Memory & Minimal Context Helpers
+--==================================================
+
+local function pushMemory(role, content)
+    table.insert(chatMemory, { role = role, content = content })
+    while #chatMemory > CONFIG.MAX_MEMORY_TURNS * 2 do
+        table.remove(chatMemory, 1)
+    end
+    lastMemoryTimestamp = os.clock()
+    setStatus(
+        ui.memory,
+        math.floor(#chatMemory / 2) .. " / " .. CONFIG.MAX_MEMORY_TURNS,
+        Color3.fromRGB(180, 180, 195)
+    )
+end
+
+local function getDistanceToPlayer()
+    local playerPos = getRootPos(character)
+    local fakePos = getRootPos(fakeRig)
+    return (playerPos and fakePos) and (playerPos - fakePos).Magnitude or 0
+end
+
+--==================================================
+-- Action Execution
+--==================================================
+
+local function executeAction(action, sayText)
+    if not fakeHumanoid or not fakeRoot then return end
+
+    action = tostring(action or "FOLLOW"):upper()
+    if not VALID_ACTIONS[action] then
+        action = "FOLLOW"
+    end
+
+    if sayText and sayText ~= "" then
+        showBubble(sayText)
+    end
+
+    if action == "WAVE" or action == "DANCE" or action == "SIT" or action == "JUMP" or action == "ACTION1" or action == "ACTION2" or action == "ACTION3" then
+        triggerEmote(action)
+        return
+    end
+
+    stopEmote()
+    currentAction = action
+    lastStuckPos = nil
+    stuckStrikes = 0
+    setStatus(ui.decision, action, Color3.fromRGB(120, 180, 255))
+
+    if action == "FOLLOW" then
+        local playerPos = getRootPos(character)
+        if playerPos then
+            local offset = playerPos - fakeRoot.Position
+            if offset.Magnitude > CONFIG.FOLLOW_DISTANCE then
+                currentTarget = playerPos - offset.Unit * CONFIG.FOLLOW_DISTANCE
+            else
+                currentTarget = nil
+                fakeHumanoid:MoveTo(fakeRoot.Position)
+            end
+        end
+
+    elseif action == "WANDER" then
+        wanderTarget = makeWanderTarget()
+        currentTarget = wanderTarget
+
+    elseif action == "CIRCLE" then
+        orbitAngle = math.random() * math.pi * 2
+        currentTarget = nil
+
+    elseif action == "LOOK" or action == "STOP" then
+        currentTarget = nil
+        currentWaypoints = {}
+        fakeHumanoid:MoveTo(fakeRoot.Position)
+    end
+end
+
+--==================================================
+-- Autonomous Decisions (Never Repeats Same Idle Action)
+--==================================================
+
+local LOCAL_IDLE_POOL = { "FOLLOW", "WANDER", "LOOK", "CIRCLE", "WAVE", "DANCE", "JUMP", "SIT" }
+
+local function getLocalHeuristicDecision()
+    local dist = getDistanceToPlayer()
+    if dist > 15 then
+        return "FOLLOW"
+    end
+
+    local candidates = {}
+    for _, act in ipairs(LOCAL_IDLE_POOL) do
+        if act ~= currentAction then
+            table.insert(candidates, act)
+        end
+    end
+
+    return candidates[math.random(1, #candidates)]
+end
+
+local function getAutonomousDecision()
+    if not autoUseLLM then
+        return getLocalHeuristicDecision()
+    end
+
+    local dist = getDistanceToPlayer()
+    if dist > 15 then
+        return "FOLLOW"
+    end
+
+    local content = askOllama({
+        { role = "system", content = STATIC_AUTO_SYSTEM },
+        { role = "user", content = "near, last:" .. currentAction }
+    }, {
+        temperature = CONFIG.AUTO_TEMPERATURE,
+        topP = 0.95,
+        repeatPenalty = 1.3,
+        maxTokens = CONFIG.AUTO_MAX_TOKENS,
+        priority = false
+    })
+
+    local chosen = content and (parseActionAndReply(content) or extractActionFromToken(content)) or nil
+    if not chosen or chosen == currentAction then
+        return getLocalHeuristicDecision()
+    end
+
+    return chosen
+end
+
+--==================================================
+-- Interactive Player Chat (Lean Payload + Anti-Loop)
+--==================================================
+
+local lastOtherChatTime = 0
+
+respondToChat = function(speakerName, message, isLocalUser)
+    if not isRunning then return end
+    if not message or message == "" then return end
+
+    if not isLocalUser then
+        if os.clock() - lastOtherChatTime < CONFIG.OTHER_CHAT_COOLDOWN then return end
+        if getDistanceToPlayer() > CONFIG.OTHER_PLAYER_DISTANCE then return end
+        lastOtherChatTime = os.clock()
+    end
+
+    setStatus(ui.chat, "THINKING...", Color3.fromRGB(240, 200, 80))
+
+    task.spawn(function()
+        -- Wait briefly if rig is currently spawning/morphing instead of dropping the chat
+        local waitStart = os.clock()
+        while isRunning and (isMorphing or not fakeRig or not fakeRig.Parent) and (os.clock() - waitStart < 4) do
+            task.wait(0.1)
+        end
+        if not isRunning or not fakeRig or not fakeRig.Parent then
+            setStatus(ui.chat, "NO RIG", Color3.fromRGB(240, 80, 80))
+            return
+        end
+
+        chatWaitingCount += 1
+
+        if #chatMemory > 0 and lastMemoryTimestamp > 0
+            and (os.clock() - lastMemoryTimestamp) > CONFIG.MEMORY_TTL_SECONDS then
+            clearMemoryState(false)
+        end
+
+        local messages = {
+            { role = "system", content = getEffectiveChatSystemPrompt() }
+        }
+        for _, turn in ipairs(chatMemory) do
+            table.insert(messages, turn)
+        end
+
+        local trimmedMsg = tostring(message):gsub("%s+", " "):gsub("^%s+", ""):gsub("%s+$", ""):sub(1, 200)
+        local userContent = isLocalUser and trimmedMsg or (speakerName .. ": " .. trimmedMsg)
+        table.insert(messages, {
+            role = "user",
+            content = userContent
+        })
+
+        local raw, errReason, elapsed = askOllama(messages, {
+            temperature = CONFIG.CHAT_TEMPERATURE,
+            topP = 0.9,
+            topK = 40,
+            minP = 0.06,
+            repeatPenalty = 1.2,
+            presencePenalty = 0.6,
+            maxTokens = CONFIG.CHAT_MAX_TOKENS,
+            priority = true
+        })
+
+        chatWaitingCount = math.max(0, chatWaitingCount - 1)
+        lastUserChatFinished = os.clock()
+        if not isRunning then return end
+
+        if not raw or raw == "" then
+            setStatus(ui.chat, "ERR: " .. tostring(errReason or "EMPTY"), Color3.fromRGB(240, 80, 80))
+            return
+        end
+
+        local requestedAction, replyText = parseActionAndReply(raw)
+        replyText = replyText:sub(1, 180)
+
+        if replyText ~= "" then
+            local isDup = (lastAssistantReply ~= "" and replyText:lower() == lastAssistantReply:lower())
+            if not isDup then
+                pushMemory("user", userContent)
+                pushMemory("assistant", replyText)
+                lastAssistantReply = replyText
+            end
+
+            showBubble(replyText)
+            local label = requestedAction
+                and string.format("%s + SPOKE (%.1fs)", requestedAction, elapsed)
+                or string.format("SPOKE (%.1fs)", elapsed)
+            setStatus(ui.chat, label, Color3.fromRGB(80, 220, 120))
+        elseif requestedAction then
+            setStatus(ui.chat, string.format("ACTION: %s (%.1fs)", requestedAction, elapsed), Color3.fromRGB(80, 220, 120))
+        else
+            setStatus(ui.chat, "EMPTY REPLY", Color3.fromRGB(240, 200, 80))
+        end
+
+        if requestedAction then
+            executeAction(requestedAction, "")
+        end
+    end)
+end
+
+--==================================================
+-- Outgoing Chat Interceptor (Queues Safely to Executor Thread)
+--==================================================
+
+local function enqueueInterceptedMessage(rawMessage)
+    local trimmed = tostring(rawMessage or ""):gsub("^%s+", ""):gsub("%s+$", "")
+    if trimmed == "" then return end
+
+    local now = os.clock()
+    if trimmed == lastEnqueuedText and (now - lastEnqueuedTime) < 0.35 then
+        return
+    end
+    lastEnqueuedText = trimmed
+    lastEnqueuedTime = now
+
+    table.insert(interceptQueue, trimmed)
+end
+
+local function handleLocalIntercept(rawMessage)
+    if not chatInterceptEnabled then
+        return false
+    end
+
+    if type(rawMessage) ~= "string" then
+        return false
+    end
+
+    local trimmed = rawMessage:gsub("^%s+", ""):gsub("%s+$", "")
+    if trimmed == "" then
+        return false
+    end
+
+    -- Pure table push inside __namecall hook (no HTTP or Roblox calls on hooked thread)
+    enqueueInterceptedMessage(trimmed)
+    return true
+end
+
+local function installChatInterceptor()
+    if not CONFIG.ENABLE_CHAT_HOOK then
+        hookActive = false
+        updateInterceptUI()
+        return false
+    end
+
+    if type(hookMetaFunc) ~= "function" or type(getMethodFunc) ~= "function" then
+        hookActive = false
+        updateInterceptUI()
+        return false
+    end
+
+    env.LLMRigChatInterceptor = function(self, method, firstArg)
+        if not isRunning then return false end
+
+        if method == "SendAsync" and typeof(self) == "Instance" and self:IsA("TextChannel") then
+            return handleLocalIntercept(firstArg)
+        end
+
+        if method == "FireServer" and typeof(self) == "Instance"
+            and self:IsA("RemoteEvent") and self.Name == "SayMessageRequest" then
+            return handleLocalIntercept(firstArg)
+        end
+
+        if method == "Chat" and self == Players then
+            return handleLocalIntercept(firstArg)
+        end
+
+        return false
+    end
+
+    if not env.LLMRigNamecallHooked then
+        local ok = pcall(function()
+            local oldNamecall
+            oldNamecall = hookMetaFunc(game, "__namecall", wrapCClosure(function(self, ...)
+                local method = getMethodFunc()
+                if method == "SendAsync" or method == "FireServer" or method == "Chat" then
+                    local handler = env.LLMRigChatInterceptor
+                    if handler then
+                        local firstArg = ...
+                        if type(firstArg) == "string" and handler(self, method, firstArg) then
+                            return nil
+                        end
+                    end
+                end
+                return oldNamecall(self, ...)
+            end))
+        end)
+
+        if not ok then
+            env.LLMRigChatInterceptor = nil
+            hookActive = false
+            updateInterceptUI()
+            return false
+        end
+
+        env.LLMRigNamecallHooked = true
+    end
+
+    hookActive = true
+    updateInterceptUI()
+    return true
+end
+
+installChatInterceptor()
+
+-- Dedicated executor-thread worker: processes intercepted chat & sends to LLM
+task.spawn(function()
+    while isRunning do
+        if #interceptQueue > 0 then
+            local rawMsg = table.remove(interceptQueue, 1)
+            local stripped = extractAICommand(rawMsg)
+            local prompt = (stripped ~= nil) and stripped or rawMsg
+
+            if prompt ~= "" then
+                -- Only trigger morph on explicit "/morph <user>" or ".ai morph <user>"
+                local morphTarget = prompt:match("^/[Mm][Oo][Rr][Pp][Hh]%s+(.+)$")
+                    or (stripped ~= nil and prompt:match("^[Mm][Oo][Rr][Pp][Hh]%s+(.+)$"))
+
+                if morphTarget then
+                    morphToPlayer(morphTarget)
+                else
+                    showLocalSystemEcho("[You -> " .. CONFIG.NPC_NAME .. "] " .. prompt)
+                    respondToChat(LocalPlayer.DisplayName, prompt, true)
+                end
+            end
+        end
+        task.wait(0.03)
+    end
+end)
+
+--==================================================
+-- Chat Listener (Fallback if No Hook + Optional Others)
+--==================================================
+
+local chatConnected = hookActive
+
+local function onIncomingChatMessage(uid, speakerName, rawText)
+    local isLocal = (uid == LocalPlayer.UserId)
+
+    if isLocal then
+        if hookActive or not chatInterceptEnabled then return end
+        enqueueInterceptedMessage(rawText)
+        return
+    end
+
+    if not CONFIG.LISTEN_TO_OTHER_PLAYERS then return end
+    local prompt = extractAICommand(rawText)
+    if prompt and prompt ~= "" then
+        respondToChat(speakerName, prompt, false)
+    end
+end
+
+if (not hookActive) or CONFIG.LISTEN_TO_OTHER_PLAYERS then
+    if isModernChat then
+        local ok = pcall(function()
+            trackConn(TextChatService.MessageReceived:Connect(function(textChatMessage)
+                if not textChatMessage or not textChatMessage.TextSource then return end
+                local uid = textChatMessage.TextSource.UserId
+                local speaker = Players:GetPlayerByUserId(uid)
+                onIncomingChatMessage(uid, speaker and speaker.DisplayName or "Player", textChatMessage.Text)
+            end))
+        end)
+        chatConnected = chatConnected or ok
+    else
+        local ok = pcall(function()
+            local function hookPlayer(plr)
+                if plr == LocalPlayer or CONFIG.LISTEN_TO_OTHER_PLAYERS then
+                    trackConn(plr.Chatted:Connect(function(msg)
+                        onIncomingChatMessage(plr.UserId, plr.DisplayName, msg)
+                    end))
+                end
+            end
+            for _, plr in ipairs(Players:GetPlayers()) do
+                hookPlayer(plr)
+            end
+            if CONFIG.LISTEN_TO_OTHER_PLAYERS then
+                trackConn(Players.PlayerAdded:Connect(hookPlayer))
+            end
+        end)
+        chatConnected = chatConnected or ok
+    end
+end
+
+setStatus(
+    ui.chat,
+    chatConnected and "READY" or "USE HUD INPUT",
+    chatConnected and Color3.fromRGB(80, 220, 120) or Color3.fromRGB(240, 200, 80)
+)
+
+--==================================================
+-- Main Heartbeat Loop
+--==================================================
+
+trackConn(RunService.Heartbeat:Connect(function(dt)
+    if not isRunning
+        or not fakeRig or not fakeRig.Parent
+        or not fakeHumanoid or fakeHumanoid.Health <= 0
+        or not fakeRoot then
+        return
+    end
+
+    local playerPos = getRootPos(character)
+    if playerPos then
+        local dist = (playerPos - fakeRoot.Position).Magnitude
+        setStatus(ui.distance, string.format("%.1f studs", dist), Color3.fromRGB(200, 210, 230))
+
+        if not aiPaused and dist > CONFIG.TELEPORT_DISTANCE then
+            teleportNearPlayer()
+            return
+        end
+    end
+
+    updateHeadTracking(dt)
+
+    if aiPaused then return end
+
+    if currentAction == "LOOK" or currentAction == "WAVE" then
+        facePlayerSmooth(dt)
+        return
+    end
+
+    if currentAction == "FOLLOW" and playerPos then
+        local offset = playerPos - fakeRoot.Position
+        if offset.Magnitude > CONFIG.FOLLOW_DISTANCE then
+            currentTarget = playerPos - offset.Unit * CONFIG.FOLLOW_DISTANCE
+        else
+            currentTarget = nil
+            fakeHumanoid:MoveTo(fakeRoot.Position)
+            facePlayerSmooth(dt)
+        end
+
+    elseif currentAction == "CIRCLE" and playerPos then
+        orbitAngle += dt * 1.15
+        local orbitRadius = 8
+        currentTarget = playerPos + Vector3.new(
+            math.cos(orbitAngle) * orbitRadius,
+            0,
+            math.sin(orbitAngle) * orbitRadius
+        )
+
+    elseif currentAction == "WANDER" and wanderTarget then
+        if (fakeRoot.Position - wanderTarget).Magnitude < 4 then
+            currentAction = "LOOK"
+            currentTarget = nil
+            fakeHumanoid:MoveTo(fakeRoot.Position)
+            setStatus(ui.decision, "WANDER DONE", Color3.fromRGB(120, 180, 255))
+        end
+    end
+
+    if currentTarget then
+        stepMovement(currentTarget)
+    end
+end))
+
+--==================================================
+-- Background Loops
+--==================================================
+
+task.spawn(function()
+    checkOllama()
+    while isRunning do
+        task.wait(CONFIG.HEALTH_POLL_INTERVAL)
+        if not isRunning then break end
+        if not llmBusy and chatWaitingCount == 0 then
+            checkOllama()
+        end
+    end
+end)
+
+task.spawn(function()
+    if not createRig() then return end
+
+    while isRunning do
+        task.wait(CONFIG.DECISION_INTERVAL)
+        if not isRunning then break end
+
+        if not isMorphing and (not fakeRig or not fakeRig.Parent or not fakeHumanoid or fakeHumanoid.Health <= 0) then
+            createRig()
+            continue
+        end
+
+        if aiPaused or isMorphing or chatWaitingCount > 0 then
+            continue
+        end
+
+        local inChatGrace = (os.clock() - lastUserChatFinished) < CONFIG.CHAT_GRACE_SECONDS
+        if autoUseLLM and (inChatGrace or not ollamaOnline or llmBusy) then
+            continue
+        end
+
+        local act = getAutonomousDecision()
+        if isRunning and not aiPaused and not isMorphing and chatWaitingCount == 0 then
+            executeAction(act, "")
+        end
+    end
+end)
+
+--==================================================
+-- Respawn Handling & Clean Unload
+--==================================================
+
+trackConn(LocalPlayer.CharacterAdded:Connect(function(newChar)
+    loadCharacter(newChar)
+    task.wait(1)
+    if not isRunning then return end
+
+    if not fakeRig or not fakeRig.Parent or not fakeHumanoid or fakeHumanoid.Health <= 0 then
+        createRig()
+    else
+        teleportNearPlayer()
+    end
+end))
+
+cleanup = function()
+    isRunning = false
+    env.LLMRigChatInterceptor = nil
+    table.clear(interceptQueue)
+
+    for _, conn in ipairs(connections) do
+        pcall(function() conn:Disconnect() end)
+    end
+    table.clear(connections)
+
+    setActiveCustomDesc(nil)
+
+    if fakeRig and fakeRig.Parent then
+        fakeRig:Destroy()
+    end
+    if ui and ui.gui and ui.gui.Parent then
+        ui.gui:Destroy()
+    end
+
+    env.LLMRigCleanup = nil
+end
+
+env.LLMRigCleanup = cleanup
