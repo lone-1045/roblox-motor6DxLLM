@@ -42,8 +42,8 @@ end
 --==================================================
 
 local CONFIG = {
-    ANIMATION_BASE_URL = "https://raw.githubusercontent.com/OWNER/REPO/main/animations/",
-    ANIMATION_MANIFEST_URL = "https://raw.githubusercontent.com/OWNER/REPO/main/animations/animation_manifest.json",
+    ANIMATION_BASE_URL = "https://github.com/lone-1045/roblox-motor6DxLLM",
+    ANIMATION_MANIFEST_URL = "https://github.com/lone-1045/roblox-motor6DxLLM/blob/main/animations/animation_manifest.json",
     BASE_URL = "http://192.168.0.157:11434",
     MODEL = "mesakh123/nemotron-3.5-bolt-abliterated:e4b",
 
