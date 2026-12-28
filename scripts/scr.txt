@@ -42,8 +42,8 @@ end
 --==================================================
 
 local CONFIG = {
-    ANIMATION_BASE_URL = "https://github.com/lone-1045/roblox-motor6DxLLM",
-    ANIMATION_MANIFEST_URL = "https://github.com/lone-1045/roblox-motor6DxLLM/blob/main/animations/animation_manifest.json",
+    ANIMATION_BASE_URL = "https://raw.githubusercontent.com/lone-1045/roblox-motor6DxLLM/main/animations/",
+    ANIMATION_MANIFEST_URL = "https://raw.githubusercontent.com/lone-1045/roblox-motor6DxLLM/main/animations/animation_manifest.json",
     BASE_URL = "http://192.168.0.157:11434",
     MODEL = "mesakh123/nemotron-3.5-bolt-abliterated:e4b",
 
@@ -1374,13 +1374,19 @@ loadRemoteAnimation = function(name, fallback)
         return request({ Url = CONFIG.ANIMATION_MANIFEST_URL, Method = "GET", Headers = buildHeaders(false) })
     end)
     if not ok or not response or not response.Body or (response.StatusCode and response.StatusCode >= 400) then return fallback, "MANIFEST FETCH FAILED" end
-    local decodedOk, manifest = pcall(function() return HttpService:JSONDecode(response.Body) end)
-    if not decodedOk or type(manifest) ~= "table" or type(manifest.animations) ~= "table" then return fallback, "BAD MANIFEST" end
+    local manifestBody = tostring(response.Body or ""):gsub("^%239EF%239BB%239BF", "")
+    manifestBody = manifestBody:gsub("^%s+", ""):gsub("%s+$", "")
+    local decodedOk, manifest = pcall(function() return HttpService:JSONDecode(manifestBody) end)
+    if not decodedOk or type(manifest) ~= "table" or type(manifest.animations) ~= "table" then
+        warn("[LLMRig] Bad manifest response:", manifestBody:sub(1, 180))
+        return fallback, "BAD MANIFEST"
+    end
     local path = manifest.animations[name]
     if type(path) ~= "string" or path == "" then return fallback, "ANIMATION NOT FOUND" end
     local fileOk, fileResponse = pcall(function() return request({ Url = CONFIG.ANIMATION_BASE_URL .. path, Method = "GET", Headers = buildHeaders(false) }) end)
     if not fileOk or not fileResponse or not fileResponse.Body or (fileResponse.StatusCode and fileResponse.StatusCode >= 400) then return fallback, "ANIMATION FETCH FAILED" end
-    local jsonOk, data = pcall(function() return HttpService:JSONDecode(fileResponse.Body) end)
+    local animationBody = tostring(fileResponse.Body or ""):gsub("^%239EF%239BB%239BF", "")
+    local jsonOk, data = pcall(function() return HttpService:JSONDecode(animationBody) end)
     if not jsonOk then return fallback, "BAD ANIMATION JSON" end
     local animation, err = decodeRemoteAnimation(data)
     if not animation then return fallback, err end
