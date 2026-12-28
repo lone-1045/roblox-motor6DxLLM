@@ -106,7 +106,7 @@ local DEFAULT_USER_PROMPT = string.format(
 )
 
 -- Hidden & locked action hints (always appended before sending to Ollama, never shown in editor)
-local LOCKED_ACTION_HINTS = "If asked to move or emote, start with ONE tag: [FOLLOW] [WANDER] [STOP] [LOOK] [WAVE] [DANCE] [SIT] [JUMP] [CIRCLE] [ACTION1] [ACTION2] [ACTION3]."
+local LOCKED_ACTION_HINTS = "If asked to move or emote, start with ONE tag: [FOLLOW] [WANDER] [STOP] [LOOK] [WAVE] [DANCE] [SIT] [JUMP] [CIRCLE] [ACTION1] [ACTION2] [ACTION3] [ACTION4] [ACTION5]."
 
 local customPersonaPrompt = DEFAULT_USER_PROMPT
 
@@ -291,7 +291,7 @@ end
 
 local VALID_ACTIONS = {
     FOLLOW = true, WANDER = true, STOP = true, LOOK = true,
-    WAVE = true, DANCE = true, SIT = true, JUMP = true, CIRCLE = true, ACTION1 = true,
+    WAVE = true, DANCE = true, SIT = true, JUMP = true, CIRCLE = true, ACTION1 = true, ACTION2 = true, ACTION3 = true, ACTION4 = true, ACTION5 = true,
 }
 
 local ACTION_ALIASES = {
@@ -304,7 +304,7 @@ local ACTION_ALIASES = {
     SIT = "SIT", REST = "SIT", CHILL = "SIT",
     JUMP = "JUMP", HOP = "JUMP", LEAP = "JUMP", BOUNCE = "JUMP",
     CIRCLE = "CIRCLE", ORBIT = "CIRCLE", SPIN = "CIRCLE",
-    ACTION1 = "ACTION1", ACTION2 = "ACTION2", ACTION3 = "ACTION3",
+    ACTION1 = "ACTION1", ACTION2 = "ACTION2", ACTION3 = "ACTION3", ACTION4 = "ACTION4", ACTION5 = "ACTION5",
 }
 
 local function cleanLLMText(text)
@@ -1272,6 +1272,8 @@ clearMemoryState(false)
 local ACTION1_ANIM = nil
 local ACTION2_ANIM = nil
 local ACTION3_ANIM = nil
+local ACTION4_ANIM = nil
+local ACTION5_ANIM = nil
 local EMBEDDED_ACTION1_ANIM = {
 	length = 4.283333,
 	loop = false,
@@ -1426,9 +1428,13 @@ task.spawn(function()
     if remoteError then warn("[LLMRig] Remote ACTION1 unavailable; using embedded fallback:", remoteError) end
     local action2 = loadRemoteAnimation("ACTION2", nil)
     local action3 = loadRemoteAnimation("ACTION3", nil)
+    local action4 = loadRemoteAnimation("ACTION4", nil)
+    local action5 = loadRemoteAnimation("ACTION5", nil)
     ACTION2_ANIM = action2
     ACTION3_ANIM = action3
-    print("[LLMRig] Remote animations loaded:", ACTION1_ANIM ~= nil, ACTION2_ANIM ~= nil, ACTION3_ANIM ~= nil)
+    ACTION4_ANIM = action4
+    ACTION5_ANIM = action5
+    print("[LLMRig] Remote animations loaded:", ACTION1_ANIM ~= nil, ACTION2_ANIM ~= nil, ACTION3_ANIM ~= nil, ACTION4_ANIM ~= nil, ACTION5_ANIM ~= nil)
 end)
 
 --==================================================
@@ -1508,7 +1514,7 @@ triggerEmote = function(emoteName)
     lastStuckPos = nil
     stuckStrikes = 0
 
-    local actionAnim = ({ ACTION1 = ACTION1_ANIM, ACTION2 = ACTION2_ANIM, ACTION3 = ACTION3_ANIM })[emoteName]
+    local actionAnim = ({ ACTION1 = ACTION1_ANIM, ACTION2 = ACTION2_ANIM, ACTION3 = ACTION3_ANIM, ACTION4 = ACTION4_ANIM, ACTION5 = ACTION5_ANIM })[emoteName]
     if actionAnim then
         if M6D.play(actionAnim) then
             currentAction = emoteName
@@ -2241,7 +2247,7 @@ local function executeAction(action, sayText)
         showBubble(sayText)
     end
 
-    if action == "WAVE" or action == "DANCE" or action == "SIT" or action == "JUMP" or action == "ACTION1" or action == "ACTION2" or action == "ACTION3" then
+    if action == "WAVE" or action == "DANCE" or action == "SIT" or action == "JUMP" or action == "ACTION1" or action == "ACTION2" or action == "ACTION3" or action == "ACTION4" or action == "ACTION5" then
         triggerEmote(action)
         return
     end
