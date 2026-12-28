@@ -2394,7 +2394,8 @@ local lastOtherChatTime = 0
 
 respondToChat = function(speakerName, message, isLocalUser)
     if not isRunning then return end
-    if not message or message == "" then return end
+    message = tostring(message or ""):gsub("^%s+", ""):gsub("%s+$", "")
+    if message == "" then return end
 
     if not isLocalUser then
         if os.clock() - lastOtherChatTime < CONFIG.OTHER_CHAT_COOLDOWN then return end
@@ -2405,16 +2406,8 @@ respondToChat = function(speakerName, message, isLocalUser)
     setStatus(ui.chat, "THINKING...", Color3.fromRGB(240, 200, 80))
 
     task.spawn(function()
-        -- Wait briefly if rig is currently spawning/morphing instead of dropping the chat
-        local waitStart = os.clock()
-        while isRunning and (isMorphing or not fakeRig or not fakeRig.Parent) and (os.clock() - waitStart < 4) do
-            task.wait(0.1)
-        end
-        if not isRunning or not fakeRig or not fakeRig.Parent then
-            setStatus(ui.chat, "NO RIG", Color3.fromRGB(240, 80, 80))
-            return
-        end
-
+        -- Chat works independently of rig creation; actions execute when a rig exists.
+        if not isRunning then return end
         chatWaitingCount += 1
 
         -- Single-turn mode: never include a previous conversation turn.
@@ -2474,7 +2467,11 @@ respondToChat = function(speakerName, message, isLocalUser)
         end
 
         if requestedAction then
-            executeAction(requestedAction, "")
+            if fakeRig and fakeRig.Parent and fakeHumanoid and fakeRoot then
+                executeAction(requestedAction, "")
+            else
+                setStatus(ui.decision, requestedAction .. " (RIG NOT READY)", Color3.fromRGB(240, 200, 80))
+            end
         end
     end)
 end
