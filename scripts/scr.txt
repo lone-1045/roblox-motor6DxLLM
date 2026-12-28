@@ -1352,7 +1352,7 @@ local EMBEDDED_ACTION1_ANIM = {
 }
 
 ACTION1_ANIM = EMBEDDED_ACTION1_ANIM
-local M6D = { joints = {}, conn = nil }
+local M6D = { joints = {}, conn = nil, holding = false }
 
 local function decodeRemoteAnimation(data)
     if type(data) ~= "table" or tonumber(data.length) == nil or tonumber(data.length) <= 0 or type(data.joints) ~= "table" then
@@ -1430,10 +1430,33 @@ function M6D.stop()
     if M6D.conn then M6D.conn:Disconnect(); M6D.conn = nil end
     for joint in M6D.joints do if joint.Parent then joint.Transform = CFrame.identity end end
     M6D.joints = {}
+    M6D.holding = false
+    if fakeHumanoid then
+        fakeHumanoid.AutoRotate = true
+        fakeHumanoid:Move(Vector3.zero, false)
+    end
+end
+
+local function stopAllAnimationTracks()
+    for _, track in pairs(animTracks) do
+        pcall(function() track:Stop(0) end)
+    end
+    activeEmoteTrack = nil
+    currentLocomotion = nil
 end
 function M6D.play(anim)
     if not fakeRig or not anim then warn("[M6D] Rig or animation missing"); return false end
     M6D.stop()
+    stopAllAnimationTracks()
+    M6D.holding = true
+    if fakeHumanoid then
+        fakeHumanoid:Move(Vector3.zero, false)
+        fakeHumanoid.AutoRotate = false
+    end
+    currentTarget = nil
+    wanderTarget = nil
+    currentWaypoints = {}
+    currentWaypointIndex = 1
     for _, obj in ipairs(fakeRig:GetDescendants()) do
         if obj:IsA("Motor6D") and obj.Part1 and anim.tracks[obj.Part1.Name] then M6D.joints[obj] = anim.tracks[obj.Part1.Name] end
     end
@@ -1451,6 +1474,7 @@ function M6D.play(anim)
             -- Disconnect without resetting transforms: ACTION1 holds its final pose.
             M6D.conn:Disconnect()
             M6D.conn = nil
+            M6D.holding = true
             currentAction = "LOOK"
         end
     end)
@@ -1525,6 +1549,7 @@ local function setupAnimations()
 end
 
 local function stopEmote()
+    if M6D.holding then M6D.stop() end
     if activeEmoteTrack then
         pcall(function() activeEmoteTrack:Stop(0.2) end)
         activeEmoteTrack = nil
@@ -1533,6 +1558,7 @@ local function stopEmote()
 end
 
 local function playLocomotion(name, speedScale)
+    if M6D.holding then M6D.stop() end
     if currentLocomotion == name then
         if animTracks[name] and speedScale then animTracks[name]:AdjustSpeed(speedScale) end
         return
@@ -1677,9 +1703,27 @@ exportRigToJSON = function()
     end
 
     local configData = {
+        Version = 2,
         AvatarName = targetAvatarName,
-        RigType = (fakeHumanoid.RigType == Enum.HumanoidRigType.R6) and "R6" or "R15"
+        RigType = (fakeHumanoid.RigType == Enum.HumanoidRigType.R6) and "R6" or "R15",
+        CustomPrompt = customPersonaPrompt,
+        ActionDescriptions = {},
+        RuntimeSettings = {
+            AutoUseLLM = autoUseLLM,
+            AIPaused = aiPaused,
+            ChatTemperature = CONFIG.CHAT_TEMPERATURE,
+            AutoTemperature = CONFIG.AUTO_TEMPERATURE,
+            FollowDistance = CONFIG.FOLLOW_DISTANCE,
+            SprintDistance = CONFIG.SPRINT_DISTANCE,
+            WanderRadius = CONFIG.WANDER_RADIUS,
+            WalkSpeed = CONFIG.WALK_SPEED,
+            RunSpeed = CONFIG.RUN_SPEED,
+            JumpPower = CONFIG.JUMP_POWER
+        }
     }
+    for actionName, description in pairs(actionDescriptions) do
+        configData.ActionDescriptions[actionName] = description
+    end
 
     for _, field in ipairs(DESC_NUMERIC_FIELDS) do
         local ok, val = pcall(function() return desc[field] end)
@@ -1766,6 +1810,28 @@ loadRigFromJSON = function(rawJson)
     isMorphing = true
     setStatus(ui.rig, "LOADING JSON...", Color3.fromRGB(240, 200, 80))
 
+    if type(data.CustomPrompt) == "string" and data.CustomPrompt ~= "" then
+        customPersonaPrompt = data.CustomPrompt
+    end
+    if type(data.ActionDescriptions) == "table" then
+        for actionName, description in pairs(data.ActionDescriptions) do
+            if ACTION_DESCRIPTION_DEFAULTS[actionName] and type(description) == "string" and description ~= "" then
+                actionDescriptions[actionName] = description
+            end
+        end
+    end
+    if type(data.RuntimeSettings) == "table" then
+        local settings = data.RuntimeSettings
+        if type(settings.AutoUseLLM) == "boolean" then autoUseLLM = settings.AutoUseLLM end
+        if type(settings.AIPaused) == "boolean" then aiPaused = settings.AIPaused end
+        if type(settings.FollowDistance) == "number" then CONFIG.FOLLOW_DISTANCE = math.max(1, settings.FollowDistance) end
+        if type(settings.SprintDistance) == "number" then CONFIG.SPRINT_DISTANCE = math.max(1, settings.SprintDistance) end
+        if type(settings.WanderRadius) == "number" then CONFIG.WANDER_RADIUS = math.max(1, settings.WanderRadius) end
+        if type(settings.WalkSpeed) == "number" then CONFIG.WALK_SPEED = math.max(1, settings.WalkSpeed) end
+        if type(settings.RunSpeed) == "number" then CONFIG.RUN_SPEED = math.max(1, settings.RunSpeed) end
+        if type(settings.JumpPower) == "number" then CONFIG.JUMP_POWER = math.max(1, settings.JumpPower) end
+    end
+
     task.spawn(function()
         local desc = Instance.new("HumanoidDescription")
 
@@ -1834,7 +1900,12 @@ loadRigFromJSON = function(rawJson)
         local spawned = createRig(savedCF)
 
         if spawned then
-            showLocalSystemEcho("[" .. CONFIG.NPC_NAME .. "] Loaded rig JSON (" .. targetAvatarName .. ")!", "#F0C27B")
+            if ui.sysPromptBtn then ui.sysPromptBtn.Text = "System Prompt" end
+            if ui.autoModeBtn then
+                ui.autoModeBtn.Text = autoUseLLM and "Auto: LLM" or "Auto: Local"
+            end
+            if ui.pauseBtn then ui.pauseBtn.Text = aiPaused and "Resume AI" or "Pause AI" end
+            showLocalSystemEcho("[" .. CONFIG.NPC_NAME .. "] Loaded rig, prompt, actions, and settings (" .. targetAvatarName .. ")!", "#F0C27B")
         else
             setActiveCustomDesc(nil)
             setStatus(ui.rig, "JSON LOAD FAILED", Color3.fromRGB(240, 80, 80))
@@ -1942,6 +2013,7 @@ createRig = function(preserveCFrame)
     fakeHumanoid.DisplayDistanceType = Enum.HumanoidDisplayDistanceType.None
 
     fakeHumanoid.Running:Connect(function(speed)
+        if M6D.conn or M6D.holding then return end
         if not isRunning or not fakeHumanoid then return end
         if speed > 0.8 then
             stopEmote()
@@ -1956,6 +2028,7 @@ createRig = function(preserveCFrame)
     end)
 
     fakeHumanoid.StateChanged:Connect(function(_, newState)
+        if M6D.conn or M6D.holding then return end
         if not isRunning then return end
         if newState == Enum.HumanoidStateType.Jumping then
             stopEmote()
@@ -2490,6 +2563,7 @@ trackConn(RunService.Heartbeat:Connect(function(dt)
     updateHeadTracking(dt)
 
     if aiPaused then return end
+    if M6D.conn or M6D.holding then return end
 
     if currentAction == "LOOK" or currentAction == "WAVE" then
         facePlayerSmooth(dt)
