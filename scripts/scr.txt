@@ -1399,7 +1399,7 @@ loadRemoteAnimation = function(name, fallback)
     if not remoteManifestCache then
         local manifestBody = fetchText(CONFIG.ANIMATION_MANIFEST_URL)
         if not manifestBody then return fallback, "MANIFEST FETCH FAILED" end
-        manifestBody = manifestBody:gsub("^%239EF%239BB%239BF", ""):gsub("^%s+", ""):gsub("%s+$", "")
+        manifestBody = manifestBody:gsub("^\239\187\191", ""):gsub("^%s+", ""):gsub("%s+$", "")
         local decodedOk, manifest = pcall(function() return HttpService:JSONDecode(manifestBody) end)
         if not decodedOk or type(manifest) ~= "table" or type(manifest.animations) ~= "table" then
             warn("[LLMRig] Bad manifest response:", manifestBody:sub(1, 180))
@@ -1411,7 +1411,7 @@ loadRemoteAnimation = function(name, fallback)
     if type(path) ~= "string" or path == "" then return fallback, "ANIMATION NOT FOUND" end
     local animationBody = fetchText(CONFIG.ANIMATION_BASE_URL .. path)
     if not animationBody then return fallback, "ANIMATION FETCH FAILED" end
-    animationBody = animationBody:gsub("^%239EF%239BB%239BF", "")
+    animationBody = animationBody:gsub("^\239\187\191", "")
     local jsonOk, data = pcall(function() return HttpService:JSONDecode(animationBody) end)
     if not jsonOk then return fallback, "BAD ANIMATION JSON" end
     local animation, err = decodeRemoteAnimation(data)
@@ -1451,7 +1451,7 @@ function M6D.play(anim)
             -- Disconnect without resetting transforms: ACTION1 holds its final pose.
             M6D.conn:Disconnect()
             M6D.conn = nil
-            currentAction = emoteName
+            currentAction = "LOOK"
         end
     end)
     return true
