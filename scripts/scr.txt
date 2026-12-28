@@ -52,13 +52,13 @@ local CONFIG = {
     },
 
     -- LLM Tuning (Higher Temp, Short Memory, Low Noise)
-    NUM_CTX = 2048,
+    NUM_CTX = 4096,
     KEEP_ALIVE = "30m",
-    CHAT_MAX_TOKENS = 1024,
+    CHAT_MAX_TOKENS = 512,
     AUTO_MAX_TOKENS = 12,
     CHAT_TEMPERATURE = 0.92,
     AUTO_TEMPERATURE = 1.0,
-    MAX_MEMORY_TURNS = 2,
+    MAX_MEMORY_TURNS = 1,
     MEMORY_TTL_SECONDS = 90,
 
     -- Autonomous Behavior (Local default protects Ollama chat KV-cache; toggleable in HUD)
