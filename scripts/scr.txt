@@ -1706,8 +1706,10 @@ exportRigToJSON = function()
         Version = 2,
         AvatarName = targetAvatarName,
         RigType = (fakeHumanoid.RigType == Enum.HumanoidRigType.R6) and "R6" or "R15",
-        CustomPrompt = customPersonaPrompt,
+        CustomPrompt = tostring(customPersonaPrompt or DEFAULT_USER_PROMPT),
+        SystemPrompt = tostring(customPersonaPrompt or DEFAULT_USER_PROMPT),
         ActionDescriptions = {},
+        ActionDescriptionsVersion = 1,
         RuntimeSettings = {
             AutoUseLLM = autoUseLLM,
             AIPaused = aiPaused,
@@ -1721,8 +1723,8 @@ exportRigToJSON = function()
             JumpPower = CONFIG.JUMP_POWER
         }
     }
-    for actionName, description in pairs(actionDescriptions) do
-        configData.ActionDescriptions[actionName] = description
+    for actionName, defaultDescription in pairs(ACTION_DESCRIPTION_DEFAULTS) do
+        configData.ActionDescriptions[actionName] = tostring(actionDescriptions[actionName] or defaultDescription)
     end
 
     for _, field in ipairs(DESC_NUMERIC_FIELDS) do
@@ -1783,7 +1785,7 @@ exportRigToJSON = function()
         copied = pcall(clipboardFunc, jsonStr)
     end
 
-    print("[LLMRig] Saved Rig JSON:\n" .. jsonStr)
+    print("[LLMRig] Saved Full Config JSON:\n" .. jsonStr)
     setStatus(ui.rig, copied and "JSON COPIED!" or "JSON IN BOX", Color3.fromRGB(80, 220, 120))
     showLocalSystemEcho(
         "[" .. CONFIG.NPC_NAME .. "] Rig JSON saved" .. (copied and " & copied to clipboard!" or " to HUD box (also printed in F9)."),
@@ -1812,6 +1814,8 @@ loadRigFromJSON = function(rawJson)
 
     if type(data.CustomPrompt) == "string" and data.CustomPrompt ~= "" then
         customPersonaPrompt = data.CustomPrompt
+    elseif type(data.SystemPrompt) == "string" and data.SystemPrompt ~= "" then
+        customPersonaPrompt = data.SystemPrompt
     end
     if type(data.ActionDescriptions) == "table" then
         for actionName, description in pairs(data.ActionDescriptions) do
