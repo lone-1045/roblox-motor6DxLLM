@@ -105,10 +105,35 @@ local DEFAULT_USER_PROMPT = string.format(
     CONFIG.PERSONALITY
 )
 
--- Hidden & locked action hints (always appended before sending to Ollama, never shown in editor)
-local LOCKED_ACTION_HINTS = "If asked to move or emote, start with ONE tag: [FOLLOW] [WANDER] [STOP] [LOOK] [WAVE] [DANCE] [SIT] [JUMP] [CIRCLE] [ACTION1] [ACTION2] [ACTION3] [ACTION4] [ACTION5]."
+-- Editable action descriptions are appended to the system prompt.
+local ACTION_DESCRIPTION_DEFAULTS = {
+    FOLLOW = "follow the player",
+    WANDER = "wander around nearby",
+    STOP = "stop moving",
+    LOOK = "look toward the player",
+    WAVE = "wave",
+    DANCE = "dance",
+    SIT = "sit",
+    JUMP = "jump",
+    CIRCLE = "circle around the player",
+    ACTION1 = "play animation action 1",
+    ACTION2 = "play animation action 2",
+    ACTION3 = "play animation action 3",
+    ACTION4 = "play animation action 4",
+    ACTION5 = "play animation action 5"
+}
+local actionDescriptions = {}
+for name, description in pairs(ACTION_DESCRIPTION_DEFAULTS) do actionDescriptions[name] = description end
 
 local customPersonaPrompt = DEFAULT_USER_PROMPT
+
+local function getActionHintText()
+    local parts = { "If asked to move or emote, start with ONE tag:" }
+    for _, name in ipairs({"FOLLOW", "WANDER", "STOP", "LOOK", "WAVE", "DANCE", "SIT", "JUMP", "CIRCLE", "ACTION1", "ACTION2", "ACTION3", "ACTION4", "ACTION5"}) do
+        table.insert(parts, string.format("[%s]=%s", name, actionDescriptions[name] or ACTION_DESCRIPTION_DEFAULTS[name]))
+    end
+    return table.concat(parts, " ") .. "."
+end
 
 local function getEffectiveChatSystemPrompt()
     local persona = tostring(customPersonaPrompt or DEFAULT_USER_PROMPT):gsub("^%s+", ""):gsub("%s+$", "")
@@ -116,7 +141,7 @@ local function getEffectiveChatSystemPrompt()
         persona = DEFAULT_USER_PROMPT
     end
 
-    local combined = persona .. "\n" .. LOCKED_ACTION_HINTS
+    local combined = persona .. "\n" .. getActionHintText()
     if IS_QWEN3 and not combined:lower():find("/no_think", 1, true) then
         combined = combined .. "\n/no_think"
     end
@@ -792,6 +817,7 @@ local function createDebugUI()
 
     local interceptBtn = makeActionBtn("Intercept: ON", Color3.fromRGB(46, 132, 92))
     local sysPromptBtn = makeActionBtn("System Prompt", Color3.fromRGB(115, 72, 168))
+    local actionDescBtn = makeActionBtn("Action Descriptions", Color3.fromRGB(92, 76, 156))
     local pauseBtn = makeActionBtn("Pause AI", Color3.fromRGB(52, 60, 82))
     local autoModeBtn = makeActionBtn(
         autoUseLLM and "Auto: LLM" or "Auto: Local",
@@ -801,6 +827,33 @@ local function createDebugUI()
     local emoteBtn = makeActionBtn("Dance / Wave", Color3.fromRGB(98, 62, 138))
     local clearMemBtn = makeActionBtn("Clear Memory", Color3.fromRGB(80, 56, 56))
     local pingBtn = makeActionBtn("Ping Server", Color3.fromRGB(64, 72, 92))
+
+    --==================================================
+    -- Action Description Menu
+    --==================================================
+    local actionMenu = Instance.new("Frame")
+    actionMenu.Name = "ActionDescriptionMenu"
+    actionMenu.Size = UDim2.new(0, 380, 0, 430)
+    actionMenu.Position = isCompactScreen and UDim2.new(0.5, -145, 0.5, -190) or UDim2.new(0, 360, 0, 300)
+    actionMenu.BackgroundColor3 = Color3.fromRGB(18, 19, 24)
+    actionMenu.BorderSizePixel = 0
+    actionMenu.Visible = false
+    actionMenu.Parent = gui
+    local amCorner = Instance.new("UICorner"); amCorner.CornerRadius = UDim.new(0, 10); amCorner.Parent = actionMenu
+    local amHeader = Instance.new("Frame"); amHeader.Size = UDim2.new(1, 0, 0, 32); amHeader.BackgroundColor3 = Color3.fromRGB(32, 30, 46); amHeader.BorderSizePixel = 0; amHeader.Parent = actionMenu
+    local amTitle = Instance.new("TextLabel"); amTitle.Size = UDim2.new(1, -40, 1, 0); amTitle.Position = UDim2.new(0, 10, 0, 0); amTitle.BackgroundTransparency = 1; amTitle.Text = "Action Descriptions"; amTitle.TextColor3 = Color3.fromRGB(240, 242, 255); amTitle.TextXAlignment = Enum.TextXAlignment.Left; amTitle.Font = Enum.Font.GothamBold; amTitle.TextSize = 12; amTitle.Parent = amHeader
+    local amCloseBtn = makeHeaderBtn(amHeader, -26, "✕", Color3.fromRGB(165, 50, 60))
+    attachDrag(amHeader, actionMenu)
+    local amScroll = Instance.new("ScrollingFrame"); amScroll.Size = UDim2.new(1, -18, 1, -78); amScroll.Position = UDim2.new(0, 9, 0, 40); amScroll.BackgroundColor3 = Color3.fromRGB(26, 28, 38); amScroll.BorderSizePixel = 0; amScroll.ScrollBarThickness = 5; amScroll.AutomaticCanvasSize = Enum.AutomaticSize.Y; amScroll.CanvasSize = UDim2.new(); amScroll.Parent = actionMenu
+    local amLayout = Instance.new("UIListLayout"); amLayout.Padding = UDim.new(0, 5); amLayout.Parent = amScroll
+    local actionBoxes = {}
+    for _, actionName in ipairs({"FOLLOW", "WANDER", "STOP", "LOOK", "WAVE", "DANCE", "SIT", "JUMP", "CIRCLE", "ACTION1", "ACTION2", "ACTION3", "ACTION4", "ACTION5"}) do
+        local row = Instance.new("Frame"); row.Size = UDim2.new(1, -8, 0, 28); row.BackgroundTransparency = 1; row.Parent = amScroll
+        local label = Instance.new("TextLabel"); label.Size = UDim2.new(0, 82, 1, 0); label.BackgroundTransparency = 1; label.Text = actionName; label.TextColor3 = Color3.fromRGB(190, 196, 220); label.Font = Enum.Font.GothamSemibold; label.TextSize = 10; label.TextXAlignment = Enum.TextXAlignment.Left; label.Parent = row
+        local box = Instance.new("TextBox"); box.Size = UDim2.new(1, -88, 1, 0); box.Position = UDim2.new(0, 88, 0, 0); styleTextBox(box, "Description..."); box.Text = actionDescriptions[actionName]; box.Parent = row; actionBoxes[actionName] = box
+    end
+    local amApplyBtn = makeSmallBtn(actionMenu, UDim2.new(0.48, -5, 0, 28), UDim2.new(0, 9, 1, -34), "Apply", Color3.fromRGB(46, 132, 92))
+    local amResetBtn = makeSmallBtn(actionMenu, UDim2.new(0.48, -5, 0, 28), UDim2.new(0.52, 0, 1, -34), "Reset", Color3.fromRGB(95, 58, 62))
 
     --==================================================
     -- Custom System Prompt Menu (Action Hints Hidden & Locked)
@@ -925,6 +978,29 @@ local function createDebugUI()
         Color3.fromRGB(95, 58, 62)
     )
 
+    trackConn(actionDescBtn.MouseButton1Click:Connect(function()
+        actionMenu.Visible = not actionMenu.Visible
+    end))
+    trackConn(amCloseBtn.MouseButton1Click:Connect(function()
+        actionMenu.Visible = false
+    end))
+    trackConn(amApplyBtn.MouseButton1Click:Connect(function()
+        for actionName, box in pairs(actionBoxes) do
+            local value = box.Text:gsub("^%s+", ""):gsub("%s+$", "")
+            if value ~= "" then actionDescriptions[actionName] = value end
+        end
+        clearMemoryState(false)
+        pmStatus.Text = "Action descriptions applied"
+        showLocalSystemEcho("[" .. CONFIG.NPC_NAME .. "] Action descriptions updated.", "#C29BFF")
+    end))
+    trackConn(amResetBtn.MouseButton1Click:Connect(function()
+        for actionName, defaultValue in pairs(ACTION_DESCRIPTION_DEFAULTS) do
+            actionDescriptions[actionName] = defaultValue
+            if actionBoxes[actionName] then actionBoxes[actionName].Text = defaultValue end
+        end
+        clearMemoryState(false)
+    end))
+
     trackConn(sysPromptBtn.MouseButton1Click:Connect(function()
         promptMenu.Visible = not promptMenu.Visible
         if promptMenu.Visible then
@@ -968,6 +1044,8 @@ local function createDebugUI()
         frame = frame,
         jsonBox = jsonBox,
         promptMenu = promptMenu,
+        actionMenu = actionMenu,
+        actionDescBtn = actionDescBtn,
         status = makeRow(38, "Status"),
         server = makeRow(59, "Ollama Server"),
         hook = makeRow(80, "Chat Intercept"),
@@ -1367,25 +1445,41 @@ local function decodeRemoteAnimation(data)
     return result
 end
 
-loadRemoteAnimation = function(name, fallback)
+local remoteManifestCache
+local function fetchText(url)
     local request = getRequestFunc()
-    if not request then return fallback, "NO HTTP" end
-    local ok, response = pcall(function()
-        return request({ Url = CONFIG.ANIMATION_MANIFEST_URL, Method = "GET", Headers = buildHeaders(false) })
-    end)
-    if not ok or not response or not response.Body or (response.StatusCode and response.StatusCode >= 400) then return fallback, "MANIFEST FETCH FAILED" end
-    local manifestBody = tostring(response.Body or ""):gsub("^%239EF%239BB%239BF", "")
-    manifestBody = manifestBody:gsub("^%s+", ""):gsub("%s+$", "")
-    local decodedOk, manifest = pcall(function() return HttpService:JSONDecode(manifestBody) end)
-    if not decodedOk or type(manifest) ~= "table" or type(manifest.animations) ~= "table" then
-        warn("[LLMRig] Bad manifest response:", manifestBody:sub(1, 180))
-        return fallback, "BAD MANIFEST"
+    if request then
+        local ok, response = pcall(function()
+            return request({ Url = url, Method = "GET", Headers = buildHeaders(false) })
+        end)
+        if ok and response and response.Body and (not response.StatusCode or response.StatusCode < 400) then
+            return tostring(response.Body)
+        end
     end
-    local path = manifest.animations[name]
+    local ok, body = pcall(function()
+        return game:HttpGet(url, true)
+    end)
+    if ok and type(body) == "string" and body ~= "" then return body end
+    return nil
+end
+
+loadRemoteAnimation = function(name, fallback)
+    if not remoteManifestCache then
+        local manifestBody = fetchText(CONFIG.ANIMATION_MANIFEST_URL)
+        if not manifestBody then return fallback, "MANIFEST FETCH FAILED" end
+        manifestBody = manifestBody:gsub("^%239EF%239BB%239BF", ""):gsub("^%s+", ""):gsub("%s+$", "")
+        local decodedOk, manifest = pcall(function() return HttpService:JSONDecode(manifestBody) end)
+        if not decodedOk or type(manifest) ~= "table" or type(manifest.animations) ~= "table" then
+            warn("[LLMRig] Bad manifest response:", manifestBody:sub(1, 180))
+            return fallback, "BAD MANIFEST"
+        end
+        remoteManifestCache = manifest
+    end
+    local path = remoteManifestCache.animations[name]
     if type(path) ~= "string" or path == "" then return fallback, "ANIMATION NOT FOUND" end
-    local fileOk, fileResponse = pcall(function() return request({ Url = CONFIG.ANIMATION_BASE_URL .. path, Method = "GET", Headers = buildHeaders(false) }) end)
-    if not fileOk or not fileResponse or not fileResponse.Body or (fileResponse.StatusCode and fileResponse.StatusCode >= 400) then return fallback, "ANIMATION FETCH FAILED" end
-    local animationBody = tostring(fileResponse.Body or ""):gsub("^%239EF%239BB%239BF", "")
+    local animationBody = fetchText(CONFIG.ANIMATION_BASE_URL .. path)
+    if not animationBody then return fallback, "ANIMATION FETCH FAILED" end
+    animationBody = animationBody:gsub("^%239EF%239BB%239BF", "")
     local jsonOk, data = pcall(function() return HttpService:JSONDecode(animationBody) end)
     if not jsonOk then return fallback, "BAD ANIMATION JSON" end
     local animation, err = decodeRemoteAnimation(data)
@@ -1432,14 +1526,18 @@ task.spawn(function()
     local remoteAnimation, remoteError = loadRemoteAnimation("ACTION1", EMBEDDED_ACTION1_ANIM)
     ACTION1_ANIM = remoteAnimation
     if remoteError then warn("[LLMRig] Remote ACTION1 unavailable; using embedded fallback:", remoteError) end
-    local action2 = loadRemoteAnimation("ACTION2", nil)
-    local action3 = loadRemoteAnimation("ACTION3", nil)
-    local action4 = loadRemoteAnimation("ACTION4", nil)
-    local action5 = loadRemoteAnimation("ACTION5", nil)
+    local action2, error2 = loadRemoteAnimation("ACTION2", nil)
+    local action3, error3 = loadRemoteAnimation("ACTION3", nil)
+    local action4, error4 = loadRemoteAnimation("ACTION4", nil)
+    local action5, error5 = loadRemoteAnimation("ACTION5", nil)
     ACTION2_ANIM = action2
     ACTION3_ANIM = action3
     ACTION4_ANIM = action4
     ACTION5_ANIM = action5
+    if error2 then warn("[LLMRig] ACTION2 fetch failed:", error2) end
+    if error3 then warn("[LLMRig] ACTION3 fetch failed:", error3) end
+    if error4 then warn("[LLMRig] ACTION4 fetch failed:", error4) end
+    if error5 then warn("[LLMRig] ACTION5 fetch failed:", error5) end
     print("[LLMRig] Remote animations loaded:", ACTION1_ANIM ~= nil, ACTION2_ANIM ~= nil, ACTION3_ANIM ~= nil, ACTION4_ANIM ~= nil, ACTION5_ANIM ~= nil)
 end)
 
@@ -2373,17 +2471,13 @@ respondToChat = function(speakerName, message, isLocalUser)
 
         chatWaitingCount += 1
 
-        if #chatMemory > 0 and lastMemoryTimestamp > 0
-            and (os.clock() - lastMemoryTimestamp) > CONFIG.MEMORY_TTL_SECONDS then
-            clearMemoryState(false)
-        end
+        -- Single-turn mode: never include a previous conversation turn.
+        -- Clear any legacy memory before constructing this request.
+        clearMemoryState(false)
 
         local messages = {
             { role = "system", content = getEffectiveChatSystemPrompt() }
         }
-        for _, turn in ipairs(chatMemory) do
-            table.insert(messages, turn)
-        end
 
         local trimmedMsg = tostring(message):gsub("%s+", " "):gsub("^%s+", ""):gsub("%s+$", ""):sub(1, 200)
         local userContent = isLocalUser and trimmedMsg or (speakerName .. ": " .. trimmedMsg)
@@ -2408,6 +2502,7 @@ respondToChat = function(speakerName, message, isLocalUser)
         if not isRunning then return end
 
         if not raw or raw == "" then
+            clearMemoryState(false)
             setStatus(ui.chat, "ERR: " .. tostring(errReason or "EMPTY"), Color3.fromRGB(240, 80, 80))
             return
         end
@@ -2416,12 +2511,8 @@ respondToChat = function(speakerName, message, isLocalUser)
         replyText = replyText:sub(1, 180)
 
         if replyText ~= "" then
-            local isDup = (lastAssistantReply ~= "" and replyText:lower() == lastAssistantReply:lower())
-            if not isDup then
-                pushMemory("user", userContent)
-                pushMemory("assistant", replyText)
-                lastAssistantReply = replyText
-            end
+            -- Single-turn mode: do not retain user or assistant messages.
+            clearMemoryState(false)
 
             showBubble(replyText)
             local label = requestedAction
@@ -2429,8 +2520,10 @@ respondToChat = function(speakerName, message, isLocalUser)
                 or string.format("SPOKE (%.1fs)", elapsed)
             setStatus(ui.chat, label, Color3.fromRGB(80, 220, 120))
         elseif requestedAction then
+            clearMemoryState(false)
             setStatus(ui.chat, string.format("ACTION: %s (%.1fs)", requestedAction, elapsed), Color3.fromRGB(80, 220, 120))
         else
+            clearMemoryState(false)
             setStatus(ui.chat, "EMPTY REPLY", Color3.fromRGB(240, 200, 80))
         end
 
