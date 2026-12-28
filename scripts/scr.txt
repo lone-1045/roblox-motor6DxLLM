@@ -246,22 +246,8 @@ local function extractAICommand(rawMsg)
         return nil
     end
 
-    local trimmed = rawMsg:gsub("^%s+", "")
-    local prefix = CONFIG.CHAT_PREFIX:lower()
-    local lower = trimmed:lower()
-
-    if lower == prefix then
-        return ""
-    end
-
-    if lower:sub(1, #prefix) == prefix then
-        local nextChar = trimmed:sub(#prefix + 1, #prefix + 1)
-        if nextChar == " " or nextChar == "\t" or nextChar == "\n" then
-            return trimmed:sub(#prefix + 2):gsub("^%s+", "")
-        end
-    end
-
-    return nil
+    -- Menu chat is direct input; no chat prefix or interceptor is used.
+    return rawMsg:gsub("^%s+", ""):gsub("%s+$", "")
 end
 
 local function escapeRichText(str)
