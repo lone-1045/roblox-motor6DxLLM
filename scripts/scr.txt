@@ -1432,12 +1432,15 @@ function M6D.stop()
     M6D.joints = {}
 end
 function M6D.play(anim)
-    if not fakeRig or not anim then return false end
+    if not fakeRig or not anim then warn("[M6D] Rig or animation missing"); return false end
     M6D.stop()
     for _, obj in ipairs(fakeRig:GetDescendants()) do
         if obj:IsA("Motor6D") and obj.Part1 and anim.tracks[obj.Part1.Name] then M6D.joints[obj] = anim.tracks[obj.Part1.Name] end
     end
-    if not next(M6D.joints) then warn("[M6D] No matching Motor6D joints"); return false end
+    if not next(M6D.joints) then
+        warn("[M6D] No matching Motor6D joints. Tracks:", table.concat((function() local names={}; for name in pairs(anim.tracks or {}) do table.insert(names,name) end; return names end)(), ", "))
+        return false
+    end
     local t = 0
     local signal = RunService.PreSimulation or RunService.Heartbeat
     M6D.conn = signal:Connect(function(dt)
@@ -1448,7 +1451,7 @@ function M6D.play(anim)
             -- Disconnect without resetting transforms: ACTION1 holds its final pose.
             M6D.conn:Disconnect()
             M6D.conn = nil
-            currentAction = "ACTION1"
+            currentAction = emoteName
         end
     end)
     return true
@@ -2273,7 +2276,6 @@ end
 
 local function executeAction(action, sayText)
     if not fakeHumanoid or not fakeRoot then return end
-
     action = tostring(action or "FOLLOW"):upper()
     if not VALID_ACTIONS[action] then
         action = "FOLLOW"
