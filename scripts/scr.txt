@@ -52,9 +52,9 @@ local CONFIG = {
     },
 
     -- LLM Tuning (Higher Temp, Short Memory, Low Noise)
-    NUM_CTX = 512,
+    NUM_CTX = 1024,
     KEEP_ALIVE = "30m",
-    CHAT_MAX_TOKENS = 80,
+    CHAT_MAX_TOKENS = 512,
     AUTO_MAX_TOKENS = 12,
     CHAT_TEMPERATURE = 0.92,
     AUTO_TEMPERATURE = 1.0,
